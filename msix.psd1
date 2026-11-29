@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.4'
+    ModuleVersion     = '0.75.6'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,153 +259,70 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
-## v0.75.4 (auto-fix: one repack per stage, manifests MakeAppx accepts)
+## v0.75.6 (VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports)
 
-FIXED: Invoke-MsixAutoFixFromAnalysis repacked the whole package once per shell
-handler (about 30 s each for 40 MB). K-Lite Codec Pack (83 handlers) ran past 40
-minutes.
-- Add-MsixShellHandlerExtension -Handlers declares many handlers in ONE
-  unpack/repack, with the same manifest as one call per handler. The stage uses
-  it, and skips (with a warning) an entry the cmdlet would reject.
-- Same for AddPackagedServices (Add-MsixService -Services) and
-  DeclarePackageCertificates (Add-MsixPackageCertificate takes several paths).
+FIXED: redistributable DLLs that packages import were not on the known list, so
+they were never reported or bundled: msvcp140_atomic_wait.dll (TortoiseGit),
+vcomp140.dll (a Paint.NET plugin), msvcp140_codecvt_ids.dll,
+vcruntime140_threads.dll, vccorlib140.dll, mfcm140.dll, mfcm140u.dll and
+vcamp140.dll. Their debug names are reported, never bundled. The source folder
+must hold every DLL a package imports (#153): point -SourceFolder at the Redist
+<version>\<arch> folder, which has the MFC, OpenMP and CXXAMP folders next to
+the CRT. VC++ 2010-2013 programs also need msvcr100/110/120 and msvcp100/110/120
+in it, from Microsoft's VC++ 2010, 2012 or 2013 redistributable.
 
-FIXED: a thumbnail AND a property handler on one file type declared the type
-twice ("'.mkv' is a duplicate key ... 'Extension_FileType'"). The second handler
-joins the FTA that already declares the type; if that FTA also declares other
-types, the handler is skipped with a warning.
+FIXED: helper programs in other folders got no runtime. Windows looks for a
+program's DLLs next to the program, but only the first executable's folder got
+them (Erlang/OTP's lib\os_mon\priv\bin\*.exe, Install.exe, erl_call.exe). Every
+other folder with a program that misses its runtime now gets the DLLs its own
+files import, under the same conflict rules. Get-MsixVcRuntimeReference counts a
+copy for a program only in its own folder or the VFS system folder of its
+architecture (VFS\SystemX64, VFS\SystemX86), so such a program is reported even
+when the first executable's folder has the DLL, and a copy in another folder
+(Tableau's bundled Java runtime) no longer counts for it.
 
-FIXED: removal stages left the manifest pointing at removed files. RemoveUpdaters
-deleted Chrome's updater.exe but kept the windows.service extensions on it
-(MakeAppx 0x80080204). Every file-removal stage (Remove-MsixUninstallerArtifact,
-Remove-MsixUpdaterArtifact, Remove-MsixDesktopShortcut, Remove-MsixPsf, the
-bundled-runtime strip) now uses one helper. It removes and logs:
-- the declarations that named a removed file: Extensions with that Executable
-  (service, alias, startup task, protocol, ...), com ExeServer / SurrogateServer
-  class / InProcessServer, desktop2 FirewallRules, emptied LoaderSearchPathEntry
-  folders;
-- what named a removed COM class by CLSID (verbs, thumbnail/preview/property
-  handlers, ProgIds, toast activator);
-- containers left empty.
-It never removes an Application: an Application's own Executable is kept and
-logged. AddPackagedServices skips a service whose executable an earlier stage
-removed. Remove-MsixPsf re-points extensions that named the PSF launcher.
+FIXED: the runtime's own imports were not bundled. x64 msvcp140.dll imports
+vcruntime140_1.dll and mfcm140u.dll imports mfc140u.dll, so a program that
+imports only the first still failed without the redistributable.
+Add-MsixVcRuntimeBundle reads the import tables of the source DLLs and copies
+what they need into the same folder.
 
-FIXED: Applications sharing an executable (one per Start-menu shortcut, e.g.
-"Configure Java" / "About Java" on javacpl.exe) all got the same
-AppExecutionAlias, which MakeAppx rejects. Add-MsixAlias declares each alias name
-once per package: for the Application without uap10:Parameters, else the first,
-never a name the package already has, and logs the rest. Get-MsixAliasCandidate
-returns one candidate per alias name (new SharedWith property).
+## v0.75.5 (VC++ runtime bundling: real import tables, debug CRT, per-program architecture)
 
-FIXED: Registry.dat folder tokens mapped to VFS folders MSIX does not have:
-[{ProgramFilesX86}] became VFS\ProgramFiles(x86) (not VFS\ProgramFilesX86), and
-SystemX86, CommonAppData, AppData and LocalAppData were wrong too. The path was
-returned even when no file was there, so K-Lite's 83 shell handlers pointed at
-DLLs that were not in the package.
-- Tokens now resolve to the canonical VFS folders (ProgramFilesX64/X86,
-  ProgramFilesCommonX64/X86, SystemX64/X86, Windows, Fonts, Common AppData,
-  AppData, Local AppData, ...), one table for the service, COM, shell-handler and
-  context-menu scanners and Add-MsixLegacyContextMenu.
-- A path that is not in the package maps to nothing. The shell-handler,
-  context-menu and service stages skip such an entry with a warning (new
-  UnresolvedShellHandlerEntries on the shell-handler finding), and re-check each
-  file against the package before declaring it.
+FIXED: imports past the first 8 MB of a file were never seen.
+Get-MsixVcRuntimeReference string-scanned only the first 8 MB of each .exe/.dll.
+Plex's 37 MB PlexMediaServer.dll names CONCRT140.dll at 33.3 MB, so concrt140.dll
+was not bundled and Plex stopped at "CONCRT140.dll was not found".
+- The scan now reads the PE import table and delay-import table: the headers and
+  the DLL names only, so a large file costs a few small reads.
+- A file without a readable import table is scanned whole, in blocks.
+- Names that are only text in a file no longer count. In the packages checked,
+  every bundle abort on ucrtbase.dll was such text (System.Private.CoreLib.dll,
+  Electrum, TortoiseGit, FileSeek).
 
-FIXED: an alias on a PSF-launched app was named after its Application Id
-(python.a3.a13.a17.a64.bit.exe). Add-MsixAlias now reads the PSF config.json
-target (pythonw.exe); the once-per-package rule still applies. The mutate block
-of _MsixMutateManifest receives the unpacked folder as a second argument
-(Invoke-MsixManifestTransform -ArgumentList).
+FIXED: a debug CRT reference aborted the whole bundle. Erlang/OTP's
+beam.debug.smp.dll imports ucrtbased.dll, vcruntime140d.dll, msvcp140d.dll and
+vcruntime140_1d.dll, which no redist folder holds. Add-MsixVcRuntimeBundle threw
+"Only 3 of 7 ...", and erl.exe shipped without vcruntime140.dll. The debug CRT is
+not redistributable, so it is never bundled now. A warning names those DLLs and
+the files that import them, and the release DLLs are bundled as usual. A release
+DLL that -SourceFolder lacks still fails the call (#153).
 
-FIXED: PSF was injected into Chromium-based apps that did not need it. A
-captured Chrome got PSF through a false-positive PluginDirectory finding; with
-PSF its window took 50.5 s (9.3 s without) and a chrome.exe exited 0x1.
-Chromium's sandboxed child processes refuse the injected runtime. When the
-Application PSF wraps is Chromium-based (chrome_elf.dll, msedge_elf.dll,
-libcef.dll, resources\app.asar, or a V8 snapshot next to icudtl.dat, in its
-folder or a version subfolder), PluginDirectory keeps only its manifest change,
-and InjectPsf, the runtime JAVA_HOME/DOTNET_ROOT wiring and Invoke-MsixAutoFix's
-InjectPsf/splash stages are skipped, each with a warning. Packages that already
-carry PSF are not affected.
+FIXED: DLLs were picked by the package architecture, not the importing
+program's. An x86 package with x64 programs looked for an x86 vcruntime140_1.dll,
+which does not exist, and threw. Each program now gets DLLs of its own
+architecture:
+- the package architecture next to the first executable, as before;
+- another architecture next to its own programs.
+A folder never gets a DLL that a program of another architecture needs or holds
+there; only the main program's folder is filled anyway. Existing files are never
+overwritten, and arm64 importers are reported. Each such gap is a warning.
 
-## v0.75.3 (keep a verified SDK toolchain when an update is rejected)
-
-FIXED: Initialize-MsixToolchain failed on machines that already had working SDK
-tools whenever the newest Microsoft.Windows.SDK.BuildTools release was rejected
-by Authenticode verification, as 10.0.28000.2957 was before 0.75.1.
-Install-MsixSdkTool left the installed tools alone, but Update-MsixSdkTool
-passed its error on.
-- Update-MsixSdkTool now re-verifies the installed tools with the check
-  Get-MsixToolsRoot applies, and keeps them. It writes one warning (a real
-  Write-Warning, so -WarningVariable and CI logs see it) that names the
-  rejected version and repeats the install error's advice. The result has
-  Updated = $false and a new RejectedVersion property.
-- Still an error: no SDK tools installed yet, installed tools that no longer
-  pass verification, and any failure other than a rejection (NuGet
-  unreachable, download failed).
-- The SDK advice no longer offers to pin the verified version when the
-  installed tools are already at least that version, and no longer claims
-  that Initialize-MsixToolchain always replaces a pinned SDK install. PSF is
-  unchanged: Update-MsixPsfBinary still fails on a rejected latest release.
-
-## v0.75.2 (Process Monitor / DebugView / msixmgr installs copy their files again)
-
-FIXED: since v0.71.0, Install-MsixProcMon, Install-MsixDebugView and
-Install-MsixMgr installed nothing. Their shared helper copied the verified
-archive with Copy-Item -LiteralPath "<stage>\*". -LiteralPath never expands
-wildcards, so nothing was copied:
-- Windows PowerShell 5.1 raised no error. PowerShell 7 raised a non-terminating
-  "Cannot find path" error, which rolled back only under ErrorAction Stop.
-- Otherwise the install wrote its marker and reported success. The tool looked
-  installed with only the marker in its folder, and later calls skipped it.
-- The copy now enumerates the stage and copies each item with -LiteralPath.
-  It also stops on any copy error, so the marker is written only after a real
-  copy. Destination paths containing [ ] work.
-
-REPAIR: a tool folder that holds only its install marker now counts as not
-installed. Install-MsixProcMon / Install-MsixDebugView / Install-MsixMgr
-reinstall it with a warning. Update-MsixProcMon / Update-MsixDebugView /
-Update-MsixMgr (and so Initialize-MsixToolchain) reinstall it instead of
-reporting it fresh. No -Force needed.
-
-TESTS: MSIX.ArchiveToolInstall.Tests.ps1 runs the three installers end to end
-on a real zip, with only the download and Authenticode mocked.
-
-## v0.75.1 (Windows SDK BuildTools signer)
-
-FIXED: an unpinned Install-MsixSdkTool / Initialize-MsixToolchain failed on
-every fresh machine. Microsoft.Windows.SDK.BuildTools 10.0.26100.9457 and
-10.0.28000.2957 (2026-10-28) sign appxsip.dll (x64 and x86) with
-"CN=Microsoft Windows Kits Publisher, O=Microsoft Corporation, ...". That CN was
-not in signers.json, so the install rolled back and callers only saw
-"MakeAppx.exe not found".
-- signers.json now trusts "CN=Microsoft Windows Kits Publisher," (prefix-only,
-  like the other Microsoft entries). Its chain was verified: Microsoft Windows
-  Code Signing PCA 2024 -> Microsoft Root Certificate Authority 2010, the same
-  intermediate and root as the CN=Microsoft Corporation certs on signtool and
-  MakeAppx in the same package.
-
-CLEARER FAILURE when a BuildTools release is rejected:
-- Every rejected file is reported, grouped by signer, instead of only the first.
-  Invalid or missing signatures are listed separately and are never presented
-  as fixable through signers.json.
-- Install-MsixSdkTool says that nothing was installed (and that an existing
-  install was kept). It names the signer, offers the newest verified version to
-  pin (Install-MsixSdkTool -Version 10.0.28000.2957, then
-  Initialize-MsixToolchain -Skip Sdk), and links the signers.json governance.
-- Get-MsixToolsRoot's "MakeAppx.exe not found" quotes that failure first when
-  an install failed earlier in the session.
-
-PSF PIN: TMurgent PSF v2026.10.13 and v2026.11.14 ship PsfLauncher, PsfRuntime
-and every fixup unsigned, which the module refuses. v2026.07.01 is the last
-signed release.
-- Install-MsixPsfBinary / Update-MsixPsfBinary take -Version <tag> to install or
-  keep a specific release. A rejected release now names that tag
-  (Install-MsixPsfBinary -Version v2026.07.01, then Initialize-MsixToolchain
-  -Skip Psf).
-- CI provisions PSF at that verified tag. For users, the default is still the
-  latest release.
+NEW: Get-MsixVcRuntimeReference returns Imports (each DLL with its importing file
+and that file's architecture), MissingImports and MissingDebug, and fills
+PackagePath (it was empty). Missing counts a bundled DLL only for programs of its
+architecture. Add-MsixVcRuntimeBundle returns Copied and Warnings, and scans its
+own unpacked workspace instead of unpacking the package a second time.
 
 Full history: CHANGELOG.md.
 '@

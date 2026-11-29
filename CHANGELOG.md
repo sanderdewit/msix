@@ -5,6 +5,188 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.6 - 2026-11-28 — VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports
+
+Three gaps that 0.75.5's real import tables made visible in the top-500 WinGet sweep.
+
+### Fixed: redistributable DLLs that packages import were not on the known list
+
+`Get-MsixVcRuntimeReference` knew nine release names. An import of any other DLL of the Visual
+C++ 2015-2026 redistributable was never reported, so `Add-MsixVcRuntimeBundle` never bundled it:
+
+- TortoiseGit's `TortoiseGitProc.exe` and `TortoiseGitBlame.exe` import `MSVCP140_ATOMIC_WAIT.dll`.
+- Paint.NET's `DdsFileTypePlusIO_x64.dll` imports `VCOMP140.DLL`. Paint.NET ships its own
+  `vcomp140.dll` next to `paintdotnet.exe`, which now counts as bundled.
+
+The known list now covers the whole redistributable:
+
+- **CRT**: `msvcp140_atomic_wait.dll`, `msvcp140_codecvt_ids.dll`, `vcruntime140_threads.dll` and
+  `vccorlib140.dll` are new, next to `msvcp140`, `msvcp140_1`, `msvcp140_2`, `vcruntime140`,
+  `vcruntime140_1` and `concrt140`.
+- **MFC**: `mfcm140.dll` and `mfcm140u.dll` are new, next to `mfc140` and `mfc140u`.
+- **OpenMP** `vcomp140.dll` and **C++ AMP** `vcamp140.dll` are new.
+- **Their debug names** (`msvcp140d_atomic_wait.dll`, `msvcp140d_codecvt_ids.dll`,
+  `vcruntime140_threadsd.dll`, `vccorlib140d.dll`, `mfcm140d.dll`, `mfcm140ud.dll`,
+  `vcomp140d.dll`, `vcamp140d.dll`) are reported and never bundled, like the rest of the debug CRT.
+
+The source folder must hold every DLL a package imports: a missing one still fails the call
+(#153). The MFC, OpenMP and AMP DLLs live in their own Redist folders (`Microsoft.VC14x.MFC`,
+`.OpenMP`, `.CXXAMP`), so point `-SourceFolder` at the Redist `<version>\<arch>` folder instead
+of `Microsoft.VC14x.CRT`. The MFC folder exists only when Visual Studio's MFC component is
+installed. The language DLLs (`mfc140enu.dll`, ...) are loaded at run time, not imported, so
+they are not on the list.
+
+### Fixed: helper programs in other folders got no runtime
+
+The package-architecture runtime went only next to the first application executable. Windows
+looks for a program's DLLs next to the program, so every importing `.exe` in another folder
+still needed the VC++ redistributable on the device: Erlang/OTP's `lib\os_mon\priv\bin\*.exe`,
+`Install.exe` and `lib\erl_interface\bin\erl_call.exe`, for example.
+
+- **Every other folder with a program that misses part of its runtime gets its own copy**: the
+  DLLs that the folder's own `.exe` and `.dll` files import. The first executable's folder still
+  gets every DLL its programs or any DLL of the package miss. A DLL that only a helper program
+  imports goes next to that helper alone: a helper that uses MFC no longer puts a 5.6 MB
+  `mfc140u.dll` next to a main program that does not.
+- The conflict rules are unchanged: a folder where a file of another architecture needs one of
+  the DLLs is skipped as a whole, with a warning that names the files left relying on the
+  redistributable. Existing files are never overwritten.
+- **`Get-MsixVcRuntimeReference` counts a copy for a program only where Windows looks for it**:
+  in the program's own folder, or in the package's VFS system folder of its architecture
+  (`VFS\SystemX64` is System32 for an x64 program, `VFS\SystemX86` is SysWOW64 for an x86 one),
+  where a converter puts a captured VC++ redistributable. A helper program is reported even when
+  the first executable's folder has the DLL, so running the bundle again on a package bundled by
+  0.75.5 adds the helper copies. A DLL's import is still served by a copy anywhere in the
+  package, because the program that loads the DLL is not known.
+- This also fixes a wrong "satisfied" for a program whose package holds the DLL only in some
+  other folder. Tableau Desktop's `tableau.exe` counted the private copies of its bundled Java
+  runtime (`bin\jre\bin\msvcp140.dll`, `vcruntime140.dll`), so 0.75.5 would have bundled
+  `msvcp140_1.dll` and `concrt140.dll` next to it without the `msvcp140.dll` they need.
+
+### Fixed: the runtime's own imports were not bundled
+
+The redistributable DLLs import each other. x64 `msvcp140.dll`, `concrt140.dll` and
+`mfc140u.dll` import `vcruntime140_1.dll`, `mfcm140u.dll` imports `mfc140u.dll`, and
+`vcamp140.dll` imports `concrt140.dll`. A program that imports only the first DLL got a bundle
+that cannot load on a device without the redistributable. An x64 program built with Visual
+Studio 2017 imports `MSVCP140.dll` and `VCRUNTIME140.dll` but not `VCRUNTIME140_1.dll`, which the
+current `msvcp140.dll` needs.
+
+- **`Add-MsixVcRuntimeBundle` reads the import tables of the DLLs in `-SourceFolder`** and copies
+  each DLL's runtime dependencies into the same folder. A dependency the source folder lacks
+  fails the call like any other missing DLL (#153).
+- Dependencies count for the conflict rules too. A file of another architecture that needs
+  `vcruntime140.dll` only through its `msvcp140.dll` still keeps a wrong-architecture
+  `vcruntime140.dll` out of its folder.
+
+### Measured
+
+The bundling decision (analysis and copy plan, no repack) on the 111 raw top-500 sweep packages
+still on disk, 0.75.5 with the redist folder it had against 0.75.6 with MFC, OpenMP and C++ AMP
+added to that folder:
+
+- 13 packages change. 79 miss nothing, in both.
+- **TortoiseGit and Tableau Desktop bundle now.** Both failed on `mfc140u.dll`. TortoiseGit also
+  gets `msvcp140_atomic_wait.dll`, Tableau the `msvcp140.dll` and `vcruntime140.dll` above.
+- **Helper-program folders get their own copy** in Erlang/OTP (3 folders), FreeCAD (`lib\qt6`,
+  `lib\qt6\bin`), Tableau (`bin\yaxcat`), Cursor, Electrum, THS, RStudio, PostgreSQL 11 and
+  OpenSSL's test programs. Cursor's runtime moves from its Electron main folder, which imports
+  none of it, to the helper that does.
+- **The runtime chain** adds `vcruntime140.dll` next to a bundled DLL that needs it: Eraser
+  (x64, next to `vcruntime140_1.dll`) and VS Code Insiders' x86 shell extension (next to
+  `msvcp140.dll`).
+- Power Automate Desktop's x64 ffmpeg gets `msvcp140_atomic_wait.dll`. Paint.NET is unchanged:
+  it ships its own `vcomp140.dll`.
+- 8 packages failed on a Visual C++ 2010 or 2013 DLL that the redist folder did not hold
+  (`msvcr100.dll`, `msvcr120.dll`, `msvcp120.dll`). The module already knew those names. With
+  `msvcr100`/`msvcp100` (VC++ 2010 SP1, 10.0.40219.325) and `msvcr120`/`msvcp120` (VC++ 2013,
+  12.0.40664) added to the folder, all 8 bundle: Adobe Reader, GOM Player, HeidiSQL, mRemoteNG,
+  OpenBoard, OpenShot, RStudio and PostgreSQL 11. None of the 111 fails on a missing DLL now;
+  TablePlus still stops on its arm64 main executable.
+
+### Changed
+
+- The `VcRuntime` finding reads "References VC runtime DLLs that are not bundled where the
+  importing programs look for them".
+- The `-SourceFolder` help and `EXAMPLES.md` section 10 point at the Redist `<version>\<arch>`
+  folder. They also say that the Visual C++ 2010-2013 DLLs come from Microsoft's older
+  redistributables, which no Visual Studio Redist folder holds.
+
+## v0.75.5 - 2026-11-28 — VC++ runtime bundling: real import tables, the debug CRT, per-program architecture
+
+Three bugs the top-500 WinGet sweep found in `Get-MsixVcRuntimeReference` and
+`Add-MsixVcRuntimeBundle`.
+
+### Fixed: imports past the first 8 MB of a file were never seen
+
+`_GetPeImports` string-scanned only the first 8 MB of each `.exe`/`.dll` for the known VC runtime
+names. Plex's 37 MB `PlexMediaServer.dll` names `CONCRT140.dll` at 33.3 MB, so `concrt140.dll`
+was never reported or bundled, and Plex stopped at "The code execution cannot proceed because
+CONCRT140.dll was not found". Erlang/OTP's 18 MB `wxe_driver.dll` was missed the same way.
+
+- **The import table (data directory 1) and the delay-import table (13) are read** through the
+  section headers. Only the headers, the descriptors and the DLL name strings are read, so the
+  cost no longer grows with the file: about a second for Plex's 110 PE files.
+- PE32 and PE32+ both, including old VC6-style delay descriptors that hold a VA instead of an RVA.
+- **A file without a readable import table** (no MZ/PE signature, an unknown optional header, a
+  directory outside the file) is scanned whole, in 4 MB blocks with an overlap, instead of only
+  its first 8 MB.
+- **A name that is only text in a file no longer counts.** The string scan reported
+  `ucrtbase.dll` for `System.Private.CoreLib.dll` (Paint.NET), Electrum's PyInstaller executables,
+  TortoiseGit's `gitdll.dll` and FileSeek. No redist folder holds `ucrtbase.dll`, so each of those
+  bundles aborted. In the packages checked, every such abort came from text, not from an import.
+
+### Fixed: a debug CRT reference aborted the whole bundle
+
+Erlang/OTP ships a debug emulator, `erts-17.1.2\bin\beam.debug.smp.dll`, that imports
+`ucrtbased.dll`, `vcruntime140d.dll`, `msvcp140d.dll` and `vcruntime140_1d.dll`. No redist folder
+holds those, so `Add-MsixVcRuntimeBundle` threw "Only 3 of 7 VC runtime DLL(s) were found ...
+Packing now would ship a package that still fails at launch". The post-process then retried
+without bundling, and `erl.exe` failed at launch with "VCRUNTIME140.dll was not found".
+
+- **The debug CRT is never bundled**: it is not redistributable (only a Visual Studio install
+  provides it). One warning names the debug DLLs and the files that import them:
+  `Debug VC++ runtime not bundled: msvcp140d.dll, ucrtbased.dll, vcruntime140_1d.dll,
+  vcruntime140d.dll. ... beam.debug.smp.dll.`
+- The release DLLs are bundled as usual. When only debug DLLs are missing, the package is left
+  unchanged. `-Names` skips debug CRT names with the same warning.
+- **A release DLL that `-SourceFolder` lacks still fails the call**, as #153 requires: a complete
+  redist folder would fix it. The message now names the architecture
+  (`Missing: msvcp140.dll (x64)`).
+
+### Fixed: DLLs were picked by the package architecture, not the importing program's
+
+The architecture came from the first application executable and was used for every DLL. An x86
+package with x64 programs asked the source folder for an x86 `vcruntime140_1.dll`, which does
+not exist (it is x64 and arm64 only), and threw: Python Launcher, and an IPEVO Visualizer build
+whose first executable was x86. Each import now keeps the architecture of the file that imports
+it.
+
+- **The package architecture** (`-Architecture`, or the first executable's): every DLL its
+  programs miss goes next to the first executable, as before.
+- **Another architecture**: next to that architecture's importing programs (their `.exe`
+  folders, or their DLL folders when no `.exe` of that architecture imports the runtime).
+- **A folder never gets a DLL whose name a program of another architecture imports or holds
+  there.** A wrong-architecture DLL next to a program can stop it from starting even where the
+  VC++ redistributable is installed. That architecture's copies for that folder are skipped as a
+  whole, so no program gets half a runtime. Only the folder of the first executable gets the
+  package architecture anyway: the main program comes first.
+- Existing files are never overwritten. arm64 importers are reported, not bundled (bundling
+  supports x86 and x64).
+- Each gap is a warning that names the files left relying on the VC++ redistributable.
+
+### Changed
+
+- `Get-MsixVcRuntimeReference` returns `Imports` (one row per DLL and importing file: `Name`,
+  `File`, `Architecture`, `IsExecutable`), `MissingImports` and `MissingDebug`. `Missing` counts
+  a bundled DLL only for programs of its own architecture. `PackagePath` is now filled (it read a
+  variable the function never set).
+- `Add-MsixVcRuntimeBundle` returns `Copied` (`Name`, `Architecture`, `Folder` per copy) and
+  `Warnings` besides `PackagePath`, `Bundled` and `Architecture`, and logs where each DLL went.
+  Its scan uses the workspace it already unpacked instead of unpacking the package a second time.
+- `EXAMPLES.md` section 10 passed `-VcRedistRoot`, which `Add-MsixVcRuntimeBundle` has never had.
+  It uses `-SourceFolder` now and shows the new output.
+
 ## v0.75.4 - 2026-11-26 — Auto-fix: one repack per stage, and manifests MakeAppx accepts
 
 Bugs a local compatibility sweep found in `Invoke-MsixAutoFixFromAnalysis` and the scanners

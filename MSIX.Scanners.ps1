@@ -1480,7 +1480,7 @@ function Get-MsixHeuristicFinding {
             $out.Add([pscustomobject]@{
                 Severity = 'Warning'
                 Category = 'VcRuntime'
-                Symptom  = "References VC runtime DLLs that are not bundled: $($vc.Missing -join ', ')"
+                Symptom  = "References VC runtime DLLs that are not bundled where the importing programs look for them: $($vc.Missing -join ', ')"
                 Recommendation = "Add-MsixVcRuntimeBundle -PackagePath '$PackagePath' -SourceFolder <vs-redist-folder>"
                 Evidence = $vc.Missing -join ', '
                 AppId    = $null

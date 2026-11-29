@@ -18,20 +18,31 @@
 # =============================================================================
 
 # Canonical runtime DLL set: release + debug + older toolsets.
-# Release CRT: the redistributable DLLs Add-MsixVcRuntimeBundle copies in.
+# Release: the DLLs of the Visual C++ 2015-2026 (v14) redistributable that
+# Add-MsixVcRuntimeBundle copies in, from the Redist folders
+# Microsoft.VC14x.CRT, .MFC, .OpenMP and .CXXAMP. The MFC language DLLs
+# (mfc140enu.dll, ...) are loaded at run time, never imported, so they are not
+# listed. The bundling source folder must hold every name a package imports:
+# a missing one fails the bundle (#153).
 $script:ReleaseVcRuntimeDlls = @(
     'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
-    'vcruntime140.dll', 'vcruntime140_1.dll',
+    'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
+    'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll',
     'ucrtbase.dll',
-    'concrt140.dll', 'mfc140.dll', 'mfc140u.dll'
+    'concrt140.dll', 'vccorlib140.dll',
+    'mfc140.dll', 'mfc140u.dll', 'mfcm140.dll', 'mfcm140u.dll',
+    'vcomp140.dll', 'vcamp140.dll'
 )
-# Debug CRT: Visual Studio installs these for developers. They are NOT
-# redistributable, so they are reported and never bundled.
+# Debug CRT: Visual Studio installs these for developers (debug_nonredist).
+# They are NOT redistributable, so they are reported and never bundled.
 $script:DebugVcRuntimeDlls = @(
     'msvcp140d.dll', 'msvcp140_1d.dll', 'msvcp140_2d.dll',
-    'vcruntime140d.dll', 'vcruntime140_1d.dll',
+    'msvcp140d_atomic_wait.dll', 'msvcp140d_codecvt_ids.dll',
+    'vcruntime140d.dll', 'vcruntime140_1d.dll', 'vcruntime140_threadsd.dll',
     'ucrtbased.dll',
-    'concrt140d.dll', 'mfc140d.dll', 'mfc140ud.dll'
+    'concrt140d.dll', 'vccorlib140d.dll',
+    'mfc140d.dll', 'mfc140ud.dll', 'mfcm140d.dll', 'mfcm140ud.dll',
+    'vcomp140d.dll', 'vcamp140d.dll'
 )
 # Older toolsets that some apps still ship.
 $script:LegacyVcRuntimeDlls = @(
@@ -60,7 +71,14 @@ function Get-MsixVcRuntimeReference {
 
         An import is only satisfied by a bundled DLL of the importer's own
         architecture: an x64 program next to an x86 vcruntime140.dll still
-        misses its runtime.
+        misses its runtime. A program (.exe) also needs that DLL where Windows
+        looks for it: in the program's own folder, or in the package's VFS
+        system folder of its architecture (VFS\SystemX64 is System32 for an x64
+        program, VFS\SystemX86 is SysWOW64 for an x86 one), where a converter
+        puts a captured VC++ redistributable. A helper program in another
+        folder than the copy still misses it. A DLL's import counts as
+        satisfied by a copy anywhere in the package, since the program that
+        loads the DLL is not known.
 
         Use Add-MsixVcRuntimeBundle to bring the missing DLLs into the
         package.
@@ -81,6 +99,7 @@ function Get-MsixVcRuntimeReference {
           - Bundled         array of pscustomobject (Name, Path, SizeBytes,
                             Architecture) for runtime DLLs already in the package
           - Missing         string[] of runtime DLL names referenced but absent
+                            where the importing file looks for them
           - MissingImports  the Imports rows behind Missing
           - MissingDebug    the debug CRT names in Missing (ucrtbased.dll,
                             vcruntime140d.dll, ...): not redistributable, so
@@ -137,16 +156,33 @@ function Get-MsixVcRuntimeReference {
         }
 
         # An import is satisfied when the package already carries that DLL for
-        # the importer's architecture. An unreadable architecture on either side
+        # the importer's architecture where the importer finds it: for a
+        # program (.exe) in its own folder or in the VFS system folder of its
+        # architecture, for a DLL anywhere in the package (the program that
+        # loads it is not known). An unreadable architecture on either side
         # counts as a match, so nothing is reported on a guess.
+        # Keys: "name" -> architectures of its copies anywhere in the package,
+        # "folder|name" -> architectures of its copies in that folder.
         $bundledArch = @{}
         foreach ($b in $bundled) {
-            if (-not $bundledArch.ContainsKey($b.Name)) { $bundledArch[$b.Name] = [System.Collections.Generic.List[string]]::new() }
-            $bundledArch[$b.Name].Add("$($b.Architecture)")
+            foreach ($key in @($b.Name, ('{0}|{1}' -f (_MsixVcRuntimeFolderOf $b.Path), $b.Name))) {
+                if (-not $bundledArch.ContainsKey($key)) { $bundledArch[$key] = [System.Collections.Generic.List[string]]::new() }
+                $bundledArch[$key].Add("$($b.Architecture)")
+            }
         }
+        $systemFolder = @{ x64 = 'VFS\SystemX64'; x86 = 'VFS\SystemX86' }   # System32 / SysWOW64 inside the package
         $missingImports = @($imports | Where-Object {
-            $have = $bundledArch[$_.Name]
-            -not ($null -ne $have -and ($have.Contains("$($_.Architecture)") -or $have.Contains('unknown') -or $_.Architecture -eq 'unknown'))
+            $row  = $_
+            $keys = if ($row.IsExecutable) {
+                @('{0}|{1}' -f (_MsixVcRuntimeFolderOf $row.File), $row.Name) +
+                @($systemFolder[$row.Architecture] | Where-Object { $_ } | ForEach-Object { '{0}|{1}' -f $_, $row.Name })
+            } else { @($row.Name) }
+            $covered = $false
+            foreach ($key in $keys) {
+                $have = $bundledArch[$key]
+                if ($null -ne $have -and ($have.Contains("$($row.Architecture)") -or $have.Contains('unknown') -or $row.Architecture -eq 'unknown')) { $covered = $true; break }
+            }
+            -not $covered
         })
         $missing      = @($missingImports | ForEach-Object { $_.Name } | Sort-Object -Unique)
         $missingDebug = @($missing | Where-Object { $script:DebugVcRuntimeDlls -contains $_ })
@@ -423,6 +459,41 @@ function _MsixScanStreamForVcRuntimeName {
 }
 
 
+function _MsixVcRuntimeFolderOf {
+    # The folder part of a package-relative path: '' for the package root.
+    param([string]$Path)
+    $p   = "$Path" -replace '/', '\'
+    $cut = $p.LastIndexOf('\')
+    if ($cut -ge 0) { return $p.Substring(0, $cut) }
+    return ''
+}
+
+
+function _MsixReadVcRuntimeDependencies {
+    <#
+    What the runtime DLLs in a bundling source folder import themselves, read
+    from their import tables: "architecture|name" -> the runtime DLL names that
+    DLL needs. x64 msvcp140.dll needs vcruntime140_1.dll, concrt140.dll needs
+    msvcp140.dll, mfcm140u.dll needs mfc140u.dll: a program that imports only
+    the first one still fails without the others on a device without the VC++
+    redistributable. Per name and architecture the first file counts, the one
+    Add-MsixVcRuntimeBundle copies.
+    #>
+    param([AllowEmptyCollection()][object[]]$Files)
+    $deps = @{}
+    foreach ($f in @($Files)) {
+        $name = "$($f.Name)".ToLowerInvariant()
+        if ($script:KnownVcRuntimeDlls -notcontains $name -or $script:DebugVcRuntimeDlls -contains $name) { continue }
+        $key = '{0}|{1}' -f (_GetPeArchitecture -Path $f.FullName), $name
+        if ($deps.ContainsKey($key)) { continue }
+        $deps[$key] = @(@(_GetPeImports -Path $f.FullName) | ForEach-Object { "$_".ToLowerInvariant() } |
+            Where-Object { $_ -ne $name -and $script:KnownVcRuntimeDlls -contains $_ -and $script:DebugVcRuntimeDlls -notcontains $_ } |
+            Sort-Object -Unique)
+    }
+    return $deps
+}
+
+
 function _MsixPlanVcRuntimeCopy {
     <#
     Decides which runtime DLL goes into which folder. Pure apart from reading
@@ -433,11 +504,24 @@ function _MsixPlanVcRuntimeCopy {
         the DLLs and the files that import them.
       - The importer's own architecture picks the DLL; an unreadable one counts
         as the package architecture (-Architecture).
-      - Package architecture: every DLL its programs miss goes next to the first
-        application executable (-ExecutableFolder), as it always did.
+      - Package architecture: every DLL the programs next to the first
+        application executable (-ExecutableFolder) or any DLL of the package
+        miss goes next to that executable, as it always did. Every other folder
+        with a program (.exe) that misses part of its runtime gets the runtime
+        that folder's own files import: Windows looks for a program's DLLs next
+        to the program, so a helper program elsewhere (Erlang/OTP's
+        lib\os_mon\priv\bin\*.exe) never found the copy next to the first
+        executable. What only such a helper imports is not copied next to the
+        first executable as well.
       - Another architecture: next to that architecture's importing .exe files,
-        or its importing DLLs when no .exe of it imports the runtime.
-      - A folder never gets a DLL whose name another architecture imports, holds
+        or its importing DLLs when no .exe of it imports the runtime. Each of
+        those folders gets every DLL that architecture misses.
+      - -Dependencies ("architecture|name" -> names, from
+        _MsixReadVcRuntimeDependencies) completes every folder's set with what
+        those runtime DLLs import themselves (x64 msvcp140.dll needs
+        vcruntime140_1.dll, mfcm140u.dll needs mfc140u.dll).
+      - A folder never gets a DLL whose name another architecture needs there
+        (a file there imports it, directly or through its runtime), holds there
         or is given there: a wrong-architecture DLL next to a program can stop
         it even where the VC++ redistributable is installed. That (architecture,
         folder) pair is skipped as a whole, so no program gets half a runtime.
@@ -452,9 +536,11 @@ function _MsixPlanVcRuntimeCopy {
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$MissingImports,
         [Parameter(Mandatory)][ValidateSet('x86','x64')][string]$Architecture,
         [AllowEmptyString()][string]$ExecutableFolder,
-        [Parameter(Mandatory)][string]$WorkspacePath
+        [Parameter(Mandatory)][string]$WorkspacePath,
+        [hashtable]$Dependencies = @{}
     )
 
+    if ($null -eq $Dependencies) { $Dependencies = @{} }
     $copies   = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $listOf = {
@@ -466,17 +552,41 @@ function _MsixPlanVcRuntimeCopy {
     $normalise = {
         param($Row)
         $file = "$($Row.File)" -replace '/', '\'
-        $cut  = $file.LastIndexOf('\')
         [pscustomobject]@{
             Name         = "$($Row.Name)".ToLowerInvariant()
             File         = $file
-            Folder       = $(if ($cut -ge 0) { $file.Substring(0, $cut) } else { '' })
+            Folder       = (_MsixVcRuntimeFolderOf -Path $file)
             Architecture = $(if ($Row.Architecture -in 'x86', 'x64', 'arm64') { $Row.Architecture } else { $Architecture })
             IsExecutable = [bool]$Row.IsExecutable
         }
     }
+    # The runtime a DLL name stands for: the DLL plus what it imports itself,
+    # transitively (memoised per architecture and name).
+    $chains  = @{}
+    $chainOf = {
+        param([string]$Name, [string]$Arch)
+        $key = "$Arch|$Name"
+        if (-not $chains.ContainsKey($key)) {
+            $set   = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $queue = [System.Collections.Generic.Queue[string]]::new()
+            $null  = $set.Add($Name)
+            $queue.Enqueue($Name)
+            while ($queue.Count) {
+                foreach ($d in @($Dependencies["$Arch|$($queue.Dequeue())"])) {
+                    if ($d -and $script:DebugVcRuntimeDlls -notcontains "$d" -and $set.Add("$d")) { $queue.Enqueue("$d") }
+                }
+            }
+            $chains[$key] = @($set)
+        }
+        return $chains[$key]
+    }
     $all  = @($Imports | ForEach-Object { & $normalise $_ })
     $need = @($MissingImports | ForEach-Object { & $normalise $_ })
+    $byFolder = @{}   # folder -> the import rows of the files in it
+    foreach ($row in $all) {
+        if (-not $byFolder.ContainsKey($row.Folder)) { $byFolder[$row.Folder] = [System.Collections.Generic.List[object]]::new() }
+        $byFolder[$row.Folder].Add($row)
+    }
 
     $debug = @($need | Where-Object { $script:DebugVcRuntimeDlls -contains $_.Name })
     if ($debug.Count) {
@@ -495,21 +605,37 @@ function _MsixPlanVcRuntimeCopy {
     foreach ($arch in @($Architecture) + @(@('x86', 'x64') | Where-Object { $_ -ne $Architecture })) {
         $mine = @($need | Where-Object { $_.Architecture -eq $arch })
         if ($mine.Count -eq 0) { continue }
-        $names = @($mine | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        $missingNames = @($mine | ForEach-Object { $_.Name } | Sort-Object -Unique)
+
+        # Where this architecture's runtime goes, and which DLLs each folder gets.
+        $targets = [System.Collections.Generic.List[object]]::new()
         if ($arch -eq $Architecture) {
-            $folders = @($mainFolder)
+            # The first executable's folder: what its programs and any DLL miss. A
+            # DLL only a helper program imports goes next to that helper alone.
+            $mainNames = @($mine | Where-Object { -not $_.IsExecutable -or $_.Folder -eq $mainFolder } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+            if ($mainNames.Count) { $targets.Add(@{ Folder = $mainFolder; Names = $mainNames }) }
+            $helpers = @($mine | Where-Object { $_.IsExecutable -and $_.Folder -ne $mainFolder } | ForEach-Object { $_.Folder } | Sort-Object -Unique)
+            foreach ($folder in $helpers) {
+                $own = @($byFolder[$folder] | Where-Object { $_.Architecture -eq $arch -and $script:DebugVcRuntimeDlls -notcontains $_.Name } |
+                         ForEach-Object { $_.Name } | Sort-Object -Unique)
+                $targets.Add(@{ Folder = $folder; Names = $own })
+            }
         } else {
             $folders = @($mine | Where-Object { $_.IsExecutable } | ForEach-Object { $_.Folder } | Sort-Object -Unique)
             if ($folders.Count -eq 0) { $folders = @($mine | ForEach-Object { $_.Folder } | Sort-Object -Unique) }
+            foreach ($folder in $folders) { $targets.Add(@{ Folder = $folder; Names = $missingNames }) }
         }
 
-        foreach ($folder in $folders) {
+        foreach ($target in $targets) {
+            $folder  = $target.Folder
+            $names   = @(@(foreach ($n in $target.Names) { & $chainOf $n $arch }) | Sort-Object -Unique)
+            $here    = if ($byFolder.ContainsKey($folder)) { @($byFolder[$folder]) } else { @() }
             $isMain  = ($arch -eq $Architecture) -and ($folder -eq $mainFolder)
             $shown   = if ($folder) { $folder } else { '(package root)' }
             $place   = [System.Collections.Generic.List[string]]::new()
             $held    = [System.Collections.Generic.List[string]]::new()   # in the package already, other architecture
             $taken   = [System.Collections.Generic.List[string]]::new()   # planned there for the other architecture
-            $foreign = [System.Collections.Generic.List[object]]::new()   # other-architecture importers there
+            $foreign = [System.Collections.Generic.List[object]]::new()   # other-architecture files there that need it
             foreach ($name in $names) {
                 $rel  = if ($folder) { "$folder\$name" } else { $name }
                 $path = Join-Path -Path $WorkspacePath -ChildPath $rel
@@ -519,7 +645,9 @@ function _MsixPlanVcRuntimeCopy {
                     continue
                 }
                 if ($given.ContainsKey("$folder|$name")) { $taken.Add("$name ($($given["$folder|$name"]))"); continue }
-                foreach ($o in @($all | Where-Object { $_.Folder -eq $folder -and $_.Name -eq $name -and $_.Architecture -ne $arch })) { $foreign.Add($o) }
+                foreach ($o in @($here | Where-Object { $_.Architecture -ne $arch -and (& $chainOf $_.Name $_.Architecture) -contains $name })) {
+                    $foreign.Add([pscustomobject]@{ File = $o.File; Architecture = $o.Architecture; Name = $name })
+                }
                 $place.Add($name)
             }
             $served = @($mine | Where-Object { $_.Folder -eq $folder } | ForEach-Object { $_.File })
@@ -527,8 +655,8 @@ function _MsixPlanVcRuntimeCopy {
 
             if (-not $isMain -and ($held.Count -or $taken.Count -or $foreign.Count)) {
                 $why = @($held  | ForEach-Object { "the package already has $_ there" }) +
-                       @($taken | ForEach-Object { "$_ goes there for the main program" }) +
-                       @($foreign | ForEach-Object { "$($_.File) ($($_.Architecture)) imports $($_.Name)" })
+                       @($taken | ForEach-Object { "$_ goes there for other programs" }) +
+                       @($foreign | ForEach-Object { "$($_.File) ($($_.Architecture)) needs $($_.Name)" })
                 $warnings.Add(('{0} VC runtime not bundled in ''{1}'': a DLL of the wrong architecture there can stop a program from starting ({2}). These {0} files keep relying on the VC++ redistributable: {3}.' -f
                     $arch, $shown, (& $listOf $why), (& $listOf $served)))
                 continue
@@ -538,7 +666,7 @@ function _MsixPlanVcRuntimeCopy {
                     $shown, ($held -join ', '), $arch))
             }
             if ($foreign.Count) {
-                $warnings.Add(('''{0}'' gets the {1} VC runtime for the main program, but files of another architecture there import the same DLLs and keep relying on the VC++ redistributable: {2}.' -f
+                $warnings.Add(('''{0}'' gets the {1} VC runtime for the main program, but files of another architecture there need the same DLLs and keep relying on the VC++ redistributable: {2}.' -f
                     $shown, $arch, (& $listOf @($foreign | ForEach-Object { "$($_.File) ($($_.Architecture))" }))))
             }
             foreach ($name in $place) {
@@ -564,13 +692,26 @@ function Add-MsixVcRuntimeBundle {
 
         Where each DLL goes:
           - The package architecture (see -Architecture): next to the first
-            application executable.
+            application executable, and next to every other program (.exe)
+            that imports the runtime, with the DLLs the files in that
+            program's folder import. Windows looks for a program's DLLs next to
+            the program, so a helper program in another folder needs its own
+            copy.
           - Another architecture (an x86 package with x64 programs, say): next
             to that architecture's importing programs.
+          - With each DLL come the runtime DLLs it imports itself, read from
+            -SourceFolder: x64 msvcp140.dll needs vcruntime140_1.dll,
+            mfcm140u.dll needs mfc140u.dll.
           - A folder never gets a DLL whose name a program of another
             architecture needs or holds there, except next to the first
             executable, where the main program comes first. Existing files are
             never overwritten. Each such gap is reported as a warning.
+
+        Recognised release DLLs: the Visual C++ 2015-2026 redistributable's
+        CRT (msvcp140*, vcruntime140*, concrt140, vccorlib140), MFC (mfc140,
+        mfc140u, mfcm140, mfcm140u), OpenMP (vcomp140) and C++ AMP (vcamp140),
+        and the C and C++ runtime of Visual C++ 2010, 2012 and 2013
+        (msvcr100/msvcp100, msvcr110/msvcp110, msvcr120/msvcp120).
 
         The debug CRT (ucrtbased.dll, vcruntime140d.dll, msvcp140d.dll, ...)
         is never bundled: it is not redistributable. A warning names those
@@ -587,8 +728,16 @@ function Add-MsixVcRuntimeBundle {
     .PARAMETER SourceFolder
         Folder containing release-built VC runtime DLLs, x86 and/or x64 in any
         subfolders (each DLL's architecture is read from its PE header).
-        Typically the VS redist directory:
-          %ProgramFiles%\Microsoft Visual Studio\<ver>\<edition>\VC\Redist\MSVC\<ver>\<arch>\Microsoft.VC*.CRT
+        Typically the VS redist directory of one architecture, which holds the
+        Microsoft.VC*.CRT, .MFC, .OpenMP and .CXXAMP folders (.MFC only when
+        Visual Studio's MFC component is installed):
+          %ProgramFiles%\Microsoft Visual Studio\<ver>\<edition>\VC\Redist\MSVC\<ver>\<arch>
+        Not the onecore\ or debug_nonredist\ folders. For both architectures,
+        use a folder that holds the x86 and x64 copies side by side.
+        Programs built with Visual C++ 2010-2013 import msvcr100/msvcp100,
+        msvcr110/msvcp110 or msvcr120/msvcp120, which no Visual Studio Redist
+        folder holds: add those to the same folder, taken from Microsoft's
+        VC++ 2010, 2012 or 2013 redistributable.
 
     .PARAMETER Architecture
         x86 or x64: the package architecture. Defaults to whichever the
@@ -621,7 +770,7 @@ function Add-MsixVcRuntimeBundle {
 
     .EXAMPLE
         Add-MsixVcRuntimeBundle -PackagePath .\app.msix `
-            -SourceFolder 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\14.40.33807\x64\Microsoft.VC143.CRT' `
+            -SourceFolder 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\14.40.33807\x64' `
             -Pfx .\cert.pfx -PfxPassword (Read-Host -AsSecureString)
 
     .EXAMPLE
@@ -688,6 +837,7 @@ function Add-MsixVcRuntimeBundle {
         $exeRel   = if ($apps -and $apps[0]) { "$($apps[0].Executable)" -replace '/', '\' } else { '' }
         $exeDir   = if ($exeRel.Contains('\')) { $exeRel.Substring(0, $exeRel.LastIndexOf('\')) } else { '' }
         $warnings = [System.Collections.Generic.List[string]]::new()
+        $sourceDlls = @(Get-ChildItem -LiteralPath $SourceFolder -Recurse -File -ErrorAction SilentlyContinue)
         if ($Names) {
             # An explicit list: those DLLs, for -Architecture, next to the first executable.
             $debugNames = @($Names | Where-Object { $script:DebugVcRuntimeDlls -contains "$_".ToLowerInvariant() })
@@ -704,8 +854,12 @@ function Add-MsixVcRuntimeBundle {
                 Write-MsixLog -Level Info -Message 'No missing VC runtime DLLs detected; nothing to bundle.'
                 return
             }
+            # What the runtime DLLs in -SourceFolder import themselves: a folder
+            # gets the whole chain (x64 msvcp140.dll brings vcruntime140_1.dll).
+            $dependencies = _MsixReadVcRuntimeDependencies -Files $sourceDlls
             $decision = _MsixPlanVcRuntimeCopy -Imports $analysis.Imports -MissingImports $analysis.MissingImports `
-                            -Architecture $Architecture -ExecutableFolder $exeDir -WorkspacePath $workspace
+                            -Architecture $Architecture -ExecutableFolder $exeDir -WorkspacePath $workspace `
+                            -Dependencies $dependencies
             $plan = @($decision.Copies)
             foreach ($w in $decision.Warnings) { $warnings.Add($w) }
         }
@@ -717,7 +871,6 @@ function Add-MsixVcRuntimeBundle {
         Write-MsixLog -Level Info -Message ('Will bundle missing DLLs: ' + (@($plan | ForEach-Object { "$($_.Name) ($($_.Architecture))" } | Sort-Object -Unique) -join ', '))
 
         # Locate each DLL under SourceFolder by name and architecture.
-        $sourceDlls = @(Get-ChildItem -LiteralPath $SourceFolder -Recurse -File -ErrorAction SilentlyContinue)
         $found   = @{}
         $copied  = [System.Collections.Generic.List[object]]::new()
         $missing = [System.Collections.Generic.List[string]]::new()

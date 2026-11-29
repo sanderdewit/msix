@@ -287,16 +287,33 @@ $refs.MissingDebug                                     # debug CRT: reported, ne
 $pw = Read-Host -AsSecureString
 $r = Add-MsixVcRuntimeBundle `
     -PackagePath 'C:\drop\App.msix' `
-    -SourceFolder 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT' `
+    -SourceFolder 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\<version>\x64' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
     -OutputPath 'C:\drop\App-vcrt.msix'
 $r.Copied      # Name, Architecture, Folder of every DLL copied in
 $r.Warnings    # what bundling cannot fix: the debug CRT, arm64, a folder two architectures need
 ```
 
-Each program gets DLLs of its own architecture. For a package with x86 and x64
-programs, point `-SourceFolder` at a folder that holds both `Microsoft.VC143.CRT`
-folders (for example copies under `x86\` and `x64\`).
+The `<version>\x64` folder holds `Microsoft.VC143.CRT` and, next to it, the
+`.OpenMP` (`vcomp140.dll`), `.CXXAMP` (`vcamp140.dll`) and, when Visual Studio's
+MFC component is installed, `.MFC` folders. A DLL the package imports and the
+source folder lacks fails the call, so point at that folder rather than at
+`Microsoft.VC143.CRT` alone, and not at `onecore\` or `debug_nonredist\`.
+
+Each program gets DLLs of its own architecture, in its own folder: the first
+executable's folder gets every DLL the package misses, and each other program
+gets what its folder's files import, so helper programs start too. With each DLL
+come the runtime DLLs it imports itself (x64 `msvcp140.dll` brings
+`vcruntime140_1.dll`). For a package with x86 and x64 programs, point
+`-SourceFolder` at a folder that holds both architectures (for example copies of
+the two `<version>\<arch>` folders under `x86\` and `x64\`).
+
+Programs built with Visual C++ 2010, 2012 or 2013 import `msvcr100.dll` /
+`msvcp100.dll`, `msvcr110.dll` / `msvcp110.dll` or `msvcr120.dll` / `msvcp120.dll`.
+No Visual Studio Redist folder holds those, so put them in the same `x86\` and
+`x64\` folders, taken from Microsoft's VC++ 2010, 2012 or 2013 redistributable.
+The VC++ 2010 SP1 redistributable keeps its current files (10.0.40219.325) in its
+patch, `msp_kb2565063.msp`; `vc_red.cab` holds the older 10.0.40219.1 build.
 
 ---
 

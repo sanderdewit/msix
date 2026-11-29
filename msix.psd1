@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.5'
+    ModuleVersion     = '0.75.6'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,34 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.6 (VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports)
+
+FIXED: redistributable DLLs that packages import were not on the known list, so
+they were never reported or bundled: msvcp140_atomic_wait.dll (TortoiseGit),
+vcomp140.dll (a Paint.NET plugin), msvcp140_codecvt_ids.dll,
+vcruntime140_threads.dll, vccorlib140.dll, mfcm140.dll, mfcm140u.dll and
+vcamp140.dll. Their debug names are reported, never bundled. The source folder
+must hold every DLL a package imports (#153): point -SourceFolder at the Redist
+<version>\<arch> folder, which has the MFC, OpenMP and CXXAMP folders next to
+the CRT. VC++ 2010-2013 programs also need msvcr100/110/120 and msvcp100/110/120
+in it, from Microsoft's VC++ 2010, 2012 or 2013 redistributable.
+
+FIXED: helper programs in other folders got no runtime. Windows looks for a
+program's DLLs next to the program, but only the first executable's folder got
+them (Erlang/OTP's lib\os_mon\priv\bin\*.exe, Install.exe, erl_call.exe). Every
+other folder with a program that misses its runtime now gets the DLLs its own
+files import, under the same conflict rules. Get-MsixVcRuntimeReference counts a
+copy for a program only in its own folder or the VFS system folder of its
+architecture (VFS\SystemX64, VFS\SystemX86), so such a program is reported even
+when the first executable's folder has the DLL, and a copy in another folder
+(Tableau's bundled Java runtime) no longer counts for it.
+
+FIXED: the runtime's own imports were not bundled. x64 msvcp140.dll imports
+vcruntime140_1.dll and mfcm140u.dll imports mfc140u.dll, so a program that
+imports only the first still failed without the redistributable.
+Add-MsixVcRuntimeBundle reads the import tables of the source DLLs and copies
+what they need into the same folder.
+
 ## v0.75.5 (VC++ runtime bundling: real import tables, debug CRT, per-program architecture)
 
 FIXED: imports past the first 8 MB of a file were never seen.

@@ -277,18 +277,26 @@ When an app needs `vcruntime140.dll` etc., bundle them directly so the host
 doesn't need the redistributable installed.
 
 ```powershell
-# Detect which VC runtimes the EXEs reference
+# Detect which VC runtimes the EXEs and DLLs import (their import tables)
 $refs = Get-MsixVcRuntimeReference -PackagePath 'C:\drop\App.msix'
-$refs
+$refs.Missing                                          # names not in the package
+$refs.MissingImports | Format-Table Name, Architecture, File
+$refs.MissingDebug                                     # debug CRT: reported, never bundled
 
 # Bundle the matching DLLs from a VS Redist source folder
 $pw = Read-Host -AsSecureString
-Add-MsixVcRuntimeBundle `
+$r = Add-MsixVcRuntimeBundle `
     -PackagePath 'C:\drop\App.msix' `
-    -VcRedistRoot 'C:\Program Files (x86)\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT' `
+    -SourceFolder 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
     -OutputPath 'C:\drop\App-vcrt.msix'
+$r.Copied      # Name, Architecture, Folder of every DLL copied in
+$r.Warnings    # what bundling cannot fix: the debug CRT, arm64, a folder two architectures need
 ```
+
+Each program gets DLLs of its own architecture. For a package with x86 and x64
+programs, point `-SourceFolder` at a folder that holds both `Microsoft.VC143.CRT`
+folders (for example copies under `x86\` and `x64\`).
 
 ---
 

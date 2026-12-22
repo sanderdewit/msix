@@ -34,7 +34,8 @@ function Invoke-MsixAutoFixLoop {
         state, plans the next round of fixes via Invoke-MsixAutoFixFromAnalysis,
         and applies them (unsigned). The loop continues until:
 
-          NoNewFixes    — the planner has nothing to do (stable).
+          NoNewFixes    — the planner has nothing left to do, or only stages
+                          it already applied in an earlier pass (stable).
           NoRegressions — Compare-MsixTrace shows no newly-introduced failures
                           (only meaningful when -CaptureTrace is set; requires
                           Procmon to be available via Initialize-MsixToolchain).
@@ -52,7 +53,8 @@ function Invoke-MsixAutoFixLoop {
         writing anything.
 
     .PARAMETER PackagePath
-        The .msix to act on.
+        The .msix to act on. A preview (-DryRun or -WhatIf) analyses this file,
+        also when -OutputPath is given: nothing is written there.
 
     .PARAMETER MaxPasses
         Hard cap on pass count (default 5). Prevents runaway loops.
@@ -97,7 +99,8 @@ function Invoke-MsixAutoFixLoop {
     # --- Auto-fix pass-through parameters (forwarded each pass) ---
 
     .PARAMETER Pfx
-        Signing controls for the final sign-once call.
+        Certificate file (.pfx) for the final sign-once call. Without it the
+        package is signed with a certificate from the certificate store.
 
     # --- Auto-fix pass-through parameters (forwarded each pass) ---
 
@@ -192,16 +195,17 @@ function Invoke-MsixAutoFixLoop {
         throw '-CaptureTrace and -TraceLogPath are mutually exclusive.'
     }
 
-    # Per-run working directory
+    # A preview plans one pass on the package as it is and changes nothing.
+    $preview = $DryRun -or $WhatIfPreference
+
+    # Per-run working directory. It holds the reports, so -WhatIf makes it too.
     $runId  = [guid]::NewGuid().ToString('N').Substring(0, 12)
     $runDir = Join-Path -Path $env:TEMP -ChildPath "msix-autofix-loop-$runId"
-    $null   = New-Item -ItemType Directory -Path $runDir -Force
+    $null   = New-Item -ItemType Directory -Path $runDir -Force -WhatIf:$false -Confirm:$false
 
     # Determine the working copy path.
-    $targetPath = if ($OutputPath -and $OutputPath -ne $PackagePath) {
-        if (-not $DryRun) {
-            Copy-Item -LiteralPath $PackagePath -Destination $OutputPath -Force
-        }
+    $targetPath = if ($OutputPath -and $OutputPath -ne $PackagePath -and -not $preview) {
+        Copy-Item -LiteralPath $PackagePath -Destination $OutputPath -Force
         $OutputPath
     } else {
         $PackagePath
@@ -230,12 +234,15 @@ function Invoke-MsixAutoFixLoop {
     $finalReport   = $null
     $prevTracePath = $null
     $stopReason    = $null
+    # Stages applied in earlier passes. A finding that stays after its fix (a
+    # trace log that is read again, for one) plans the same stage every pass.
+    $applied = New-Object 'System.Collections.Generic.HashSet[string]'
 
     for ($pass = 1; $pass -le $MaxPasses; $pass++) {
         Write-MsixLog -Level Info -Message "AutoFixLoop pass $pass / $MaxPasses"
 
         $passDir = Join-Path -Path $runDir -ChildPath "pass-$pass"
-        $null = New-Item -ItemType Directory -Path $passDir -Force
+        $null = New-Item -ItemType Directory -Path $passDir -Force -WhatIf:$false -Confirm:$false
 
         # ── 1. Compatibility report ──
         $reportArgs = @{ PackagePath = $targetPath }
@@ -252,20 +259,24 @@ function Invoke-MsixAutoFixLoop {
         # ── 2. Plan ──
         $plan = Invoke-MsixAutoFixFromAnalysis -Report $report @fixArgs -DryRun
 
+        # Only the names and reasons: a stage's Action is a script block, and
+        # turning one into JSON takes gigabytes of memory.
+        $stages = @($plan.Plan | Where-Object { $_ } | Select-Object -Property Stage, Reason)
+        $planFile = [pscustomobject]@{ PackagePath = $targetPath; Plan = $stages; DryRun = [bool]$preview }
         _MsixWriteUtf8 -Path (Join-Path -Path $passDir -ChildPath 'plan.json') `
-                       -Text ($plan | ConvertTo-Json -Depth 10 -Compress)
+                       -Text (ConvertTo-Json -InputObject $planFile -Depth 5 -Compress)
 
         $passSummary = [pscustomobject]@{
             Pass          = $pass
             FindingCount  = @($report.Findings).Count
-            StageCount    = if ($plan) { @($plan).Count } else { 0 }
+            StageCount    = $stages.Count
             TraceDelta    = $null
             StopReason    = $null
             ArtifactPath  = $passDir
         }
 
-        # ── DryRun: only first pass plan, then stop ──
-        if ($DryRun) {
+        # ── Preview: only first pass plan, then stop ──
+        if ($preview) {
             Write-MsixLog -Level Info -Message '[DryRun] Pass 1 plan produced - exiting without writing.'
             $passSummary.StopReason = 'DryRun'
             $passSummaries.Add($passSummary)
@@ -273,7 +284,8 @@ function Invoke-MsixAutoFixLoop {
         }
 
         # ── 3. Stop: NoNewFixes ──
-        if ('NoNewFixes' -in $StopOn -and $passSummary.StageCount -eq 0) {
+        $newStages = @($stages | Where-Object { $applied.Add("$($_.Stage)|$($_.Reason)") })
+        if ('NoNewFixes' -in $StopOn -and $newStages.Count -eq 0) {
             Write-MsixLog -Level Info -Message "AutoFixLoop stopping: no new fixes planned (pass $pass)."
             $passSummary.StopReason = 'NoNewFixes'
             $stopReason = 'NoNewFixes'
@@ -344,19 +356,17 @@ function Invoke-MsixAutoFixLoop {
 
     # ── 6. Sign once ──
     $signedOk = $false
-    if (-not $DryRun) {
-        if (-not $SkipSigning -and $Pfx) {
+    if (-not $preview) {
+        if (-not $SkipSigning) {
             try {
                 if ($PSCmdlet.ShouldProcess($targetPath, 'Sign package')) {
-                    Invoke-MsixSigning -PackagePath $targetPath -Pfx $Pfx -PfxPassword $PfxPassword
+                    _MsixSignPackage -PackagePath $targetPath -Pfx $Pfx -PfxPassword $PfxPassword
                     $signedOk = $true
                     Write-MsixLog -Level Info -Message "AutoFixLoop: package signed - $targetPath"
                 }
             } catch {
-                Write-MsixLog -Level Warning -Message "AutoFixLoop: signing failed - $_"
+                Write-MsixLog -Level Warning -Message "AutoFixLoop: signing failed, the package is left unsigned - $_"
             }
-        } elseif (-not $SkipSigning -and -not $Pfx) {
-            Write-MsixLog -Level Warning -Message 'AutoFixLoop: no -Pfx supplied - package left unsigned.'
         } else {
             Write-MsixLog -Level Info -Message 'AutoFixLoop: skipping signing (-SkipSigning).'
         }

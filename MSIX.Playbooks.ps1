@@ -3,8 +3,8 @@
 # -----------------------------------------------------------------------------
 # A playbook is a curated sequence of fixer cmdlet calls that targets a
 # specific package fingerprint (Identity Name regex, signer subject regex,
-# Application Executable leaf regex, or any combination). The bus loads
-# playbooks from PowerShell files under .\playbooks\, matches them against a
+# Application Executable leaf regex, or any combination). The bus reads
+# playbooks from the files under .\playbooks\, matches them against a
 # package, and runs the steps as a single signed pass.
 #
 # Why this exists:
@@ -14,7 +14,13 @@
 #     captures domain knowledge: which fixers, in which order, with which
 #     arguments. Playbooks are that recipe.
 #
-# Anatomy of a playbook (.ps1 file that returns a hashtable):
+# SECURITY: a playbook can come from someone else, so it can only describe
+# changes to the package. The file is read as data, never run (literal values
+# only), a step can only be a command that changes a package
+# (_MsixGetStepCommand), and it cannot choose which file that is
+# (_MsixGetStepArgument).
+#
+# Anatomy of a playbook (.ps1 file that holds one hashtable):
 #
 #   @{
 #       Name        = 'Notepad++'
@@ -25,7 +31,7 @@
 #           PublisherSubject = 'Notepad\+\+ Team'             # regex (optional)
 #       }
 #       Steps = @(
-#           @{ Cmdlet = 'Import-MsixSparseShellExtension'; Args = @{ SparsePackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix' } }
+#           @{ Cmdlet = 'Import-MsixSparseShellExtension'; Args = @{ NestedPackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix' } }
 #           @{ Cmdlet = 'Set-MsixFileSystemWriteVirtualization'; Args = @{ ExcludedDirectories = @(
 #                '$(KnownFolder:LocalAppData)',
 #                '$(KnownFolder:RoamingAppData)',
@@ -47,6 +53,91 @@ $script:MsixPlaybookSearchRoots = @(
     (Join-Path -Path $PSScriptRoot -ChildPath 'playbooks')
 )
 
+function _MsixReadPlaybookFile {
+    # The hashtable in a playbook file. Read from the syntax tree, so listing
+    # the playbooks in a folder runs nothing that is in them.
+    param([Parameter(Mandatory)] [string]$Path)
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)
+    if ($errors) { throw "line $($errors[0].Extent.StartLineNumber): $($errors[0].Message)" }
+    $statement = @($ast.EndBlock.Statements)
+    if (-not $statement) { return $null }
+    $table = $null
+    if ($statement.Count -eq 1 -and -not $ast.ParamBlock -and -not $ast.BeginBlock -and -not $ast.ProcessBlock) {
+        $pipeline = $statement[0]
+        if ($pipeline -is [System.Management.Automation.Language.ReturnStatementAst]) { $pipeline = $pipeline.Pipeline }
+        if ($pipeline -is [System.Management.Automation.Language.PipelineAst] -and $pipeline.PipelineElements.Count -eq 1 -and
+            $pipeline.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst]) {
+            $table = $pipeline.PipelineElements[0].Expression
+        }
+    }
+    if ($table -isnot [System.Management.Automation.Language.HashtableAst]) {
+        throw 'the file must hold one hashtable (@{ ... }) and nothing else; it is read as data, not run.'
+    }
+    try { return $table.SafeGetValue() }
+    catch { throw "only literal values are allowed; the file is read as data, not run. $($_.Exception.Message)" }
+}
+
+function _MsixGetStepCommand {
+    <#
+    The command that a playbook or remediation-plan step names, or an error.
+
+    A step may only change the package: an Add, Import, Remove, Set or Update
+    command of this module that takes -PackagePath and -SkipSigning. Being
+    exported by the module is not enough, because that also covers commands
+    that start any program (Invoke-MsixProcess).
+
+    Looked up in the module's own export table: no wildcard, and no alias or
+    function of the same name in the caller's session.
+    #>
+    [OutputType([System.Management.Automation.FunctionInfo])]
+    param(
+        [AllowEmptyString()] [string]$Name,
+        [Parameter(Mandatory)] [string]$Step
+    )
+    $command = $null
+    $exported = $ExecutionContext.SessionState.Module.ExportedFunctions
+    if ($Name -and $exported.ContainsKey($Name)) { $command = $exported[$Name] }
+    if (-not $command) { throw "$Step references '$Name', an unknown cmdlet or one that is not from the MSIX module." }
+    if ($command.Name -notmatch '^(Add|Import|Remove|Set|Update)-' -or
+        -not $command.Parameters.ContainsKey('PackagePath') -or -not $command.Parameters.ContainsKey('SkipSigning')) {
+        throw "$Step references '$Name', which does not change a package. A step can only use the module's Add-, Import-, Remove-, Set- and Update- commands that have -PackagePath and -SkipSigning."
+    }
+    return $command
+}
+
+function _MsixGetStepArgument {
+    <#
+    The arguments for one step: its own, on the package the caller chose, and
+    without signing, which happens once after the last step.
+
+    A step cannot set the files and the certificate itself. An -OutputPath in a
+    file from someone else could overwrite any file, for one.
+    #>
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)] [System.Management.Automation.FunctionInfo]$Command,
+        [AllowNull()] [System.Collections.IDictionary]$Argument,
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [Parameter(Mandatory)] [string]$Step
+    )
+    $callArgs = @{}
+    if ($Argument) {
+        foreach ($key in @($Argument.PSBase.Keys)) {
+            # The full name: PowerShell also takes an alias or the first letters.
+            try { $name = $Command.ResolveParameter($key).Name }
+            catch { throw "$Step ($($Command.Name)): $($_.Exception.Message)" }
+            if ($name -in 'PackagePath', 'OutputPath', 'UnsignedOutputPath', 'Pfx', 'PfxPassword') {
+                throw "$Step ($($Command.Name)) sets -$name. A step works on the package that is being changed, and signing comes after the last step: remove this argument."
+            }
+            $callArgs[$name] = $Argument[$key]
+        }
+    }
+    $callArgs['PackagePath'] = $PackagePath
+    $callArgs['SkipSigning'] = $true
+    return $callArgs
+}
+
 function Get-MsixPlaybook {
     <#
     .SYNOPSIS
@@ -54,9 +145,11 @@ function Get-MsixPlaybook {
 
     .DESCRIPTION
         Scans every *.ps1 under -SearchPath (default: the module's
-        playbooks\ folder), dot-sources each, and collects the returned
-        hashtables. Bad playbooks (missing Name, missing Steps, etc.) are
-        skipped with a warning so one bad file doesn't break the bus.
+        playbooks\ folder) and collects the hashtable in each. The files are
+        read as data and never run: a playbook with variables, commands or
+        other code is skipped. Bad playbooks (code, missing Name, missing
+        Steps, etc.) are skipped with a warning so one bad file doesn't break
+        the bus.
 
     .PARAMETER SearchPath
         Override the default search roots. Pass one or more directory
@@ -79,8 +172,8 @@ function Get-MsixPlaybook {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         foreach ($file in Get-ChildItem -LiteralPath $root -Filter '*.ps1' -File -Recurse -ErrorAction SilentlyContinue) {
             try {
-                $pb = & $file.FullName
-                if (-not $pb)                       { Write-MsixLog -Level Warning -Message "Playbook '$($file.Name)' returned nothing — skipped."; continue }
+                $pb = _MsixReadPlaybookFile -Path $file.FullName
+                if (-not $pb)                       { Write-MsixLog -Level Warning -Message "Playbook '$($file.Name)' is empty — skipped."; continue }
                 if (-not $pb.Name)                  { Write-MsixLog -Level Warning -Message "Playbook '$($file.Name)' has no Name — skipped."; continue }
                 if (-not $pb.Steps -or $pb.Steps.Count -eq 0) { Write-MsixLog -Level Warning -Message "Playbook '$($pb.Name)' has no Steps — skipped."; continue }
                 $loaded += [pscustomobject]@{
@@ -171,11 +264,11 @@ function Invoke-MsixPlaybook {
           Args   = @{ Param1 = 'Value1'; ... }
 
         For every step the playbook bus:
-          1. Verifies the cmdlet exists and is from this module (refuses to
-             invoke arbitrary commands).
-          2. Injects -PackagePath (or -MSIXFolder when the cmdlet has it
-             instead) so the playbook author doesn't repeat it for every
-             step.
+          1. Verifies that the cmdlet is one of this module's commands that
+             change a package (refuses anything else). All steps are checked
+             before the first one runs.
+          2. Injects -PackagePath. A step cannot set it, or any other path
+             the package is written to.
           3. Forces -SkipSigning on every intermediate step so the final
              signing pass is a single deterministic call at the end.
           4. With -DryRun, prints the plan and stops without running.
@@ -232,40 +325,32 @@ function Invoke-MsixPlaybook {
 
     Write-MsixLog -Level Info -Message "Playbook: $($Playbook.Name) ($($Playbook.Steps.Count) step(s))"
 
-    $current = if ($OutputPath -and ($OutputPath -ne $PackagePath)) {
-        if (-not $DryRun) { Copy-Item -LiteralPath $PackagePath -Destination $OutputPath -Force }
-        $OutputPath
-    } else { $PackagePath }
+    $current = if ($OutputPath) { $OutputPath } else { $PackagePath }
+
+    # Check every step before the first one changes anything.
+    $i = 0
+    $calls = @(foreach ($step in $Playbook.Steps) {
+        $i++
+        $cmd = _MsixGetStepCommand -Name ([string]$step.Cmdlet) -Step "Step $i"
+        [pscustomobject]@{
+            Command  = $cmd
+            Argument = _MsixGetStepArgument -Command $cmd -Argument $step.Args -PackagePath $current -Step "Step $i"
+        }
+    })
+
+    if ($current -ne $PackagePath -and -not $DryRun) {
+        Copy-Item -LiteralPath $PackagePath -Destination $current -Force
+    }
 
     $i = 0
-    foreach ($step in $Playbook.Steps) {
+    foreach ($call in $calls) {
         $i++
-        $cmdletName = [string]$step.Cmdlet
-        $cmd        = Get-Command -Name $cmdletName -ErrorAction SilentlyContinue
-        if (-not $cmd) { throw "Step $i references unknown cmdlet '$cmdletName'." }
-        if ($cmd.Source -ne 'MSIX' -and $cmd.ModuleName -ne 'MSIX') {
-            # Defence-in-depth — only run cmdlets owned by this module.
-            throw "Step $i references '$cmdletName' which is not from the MSIX module (source: $($cmd.Source))."
-        }
-
-        $callArgs = @{}
-        if ($step.Args) { foreach ($k in $step.Args.Keys) { $callArgs[$k] = $step.Args[$k] } }
-
-        # Inject the right path parameter — Add-MsixCapability/PSF/etc. use
-        # -PackagePath; a few _MsixFolder-style internals use -MSIXFolder
-        # which we never route here.
-        if (-not $callArgs.ContainsKey('PackagePath') -and $cmd.Parameters.ContainsKey('PackagePath')) {
-            $callArgs['PackagePath'] = $current
-        }
-        # Force SkipSigning on every intermediate step so we sign once at end.
-        if ($cmd.Parameters.ContainsKey('SkipSigning') -and -not $callArgs.ContainsKey('SkipSigning')) {
-            $callArgs['SkipSigning'] = $true
-        }
-
-        Write-MsixLog -Level Info -Message "  Step $i / $($Playbook.Steps.Count): $cmdletName"
+        $cmd      = $call.Command
+        $callArgs = $call.Argument
+        Write-MsixLog -Level Info -Message "  Step $i / $($calls.Count): $($cmd.Name)"
         foreach ($k in $callArgs.Keys) { Write-MsixLog -Level Debug -Message "    $k = $($callArgs[$k])" }
 
-        if (-not $DryRun -and $PSCmdlet.ShouldProcess($current, "Playbook '$($Playbook.Name)' step ${i}: $cmdletName")) {
+        if (-not $DryRun -and $PSCmdlet.ShouldProcess($current, "Playbook '$($Playbook.Name)' step ${i}: $($cmd.Name)")) {
             & $cmd @callArgs
         }
     }
@@ -282,7 +367,7 @@ function Invoke-MsixPlaybook {
 
     if (-not $SkipSigning) {
         Write-MsixLog -Level Info -Message '==> Sign'
-        Invoke-MsixSigning -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
+        _MsixSignPackage -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
     } else {
         Write-MsixLog -Level Info -Message 'NoSign requested; package left unsigned.'
     }

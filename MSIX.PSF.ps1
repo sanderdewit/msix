@@ -72,15 +72,20 @@ function New-MsixPsfRegLegacyConfig {
         documented by the TMurgent PSF fork:
 
           - ModifyKeyAccess   downgrade FULL/RW masks (default)
-          - FakeDelete        deny "key not found" for legacy uninstallers
-          - DeletionMarker    suppress reads of explicitly-deleted keys
+          - FakeDelete        report success when the app may not delete a key
+          - DeletionMarker    let the app see a key as deleted
           - Hklm2Hkcu         redirect HKLM writes to HKCU (per-user)
 
     .PARAMETER Hive
         Registry hive the rule applies to: HKCU or HKLM.
 
     .PARAMETER Patterns
-        Key-path regex patterns (relative to -Hive) the rule matches.
+        The keys the rule is for, without the hive. A path such as
+        'SOFTWARE\App\*', where * stands for anything; '\*' at the end is the
+        key itself and everything under it. Or a regular expression for the
+        whole path, with double backslashes: 'SOFTWARE\\(App|Tool).*'.
+
+        PSF has no patterns for Hklm2Hkcu: it redirects every write to HKLM.
 
     .PARAMETER Type
         Behaviour: ModifyKeyAccess (default), FakeDelete, DeletionMarker,
@@ -88,8 +93,8 @@ function New-MsixPsfRegLegacyConfig {
 
     .PARAMETER Access
         Required when -Type is ModifyKeyAccess. Downgrade mapping like
-        Full2MaxAllowed, Full2RW, Full2R, RW2R, RW2MaxAllowed, or
-        NotAllowed.
+        Full2MaxAllowed, Full2RW, Full2R, RW2R or RW2MaxAllowed. (PSF does
+        not know NotAllowed; a rule with it does nothing.)
 
     .OUTPUTS
         [hashtable] suitable for Add-MsixPsfV2 -Fixups.
@@ -100,7 +105,7 @@ function New-MsixPsfRegLegacyConfig {
             -Access Full2MaxAllowed -Patterns 'SOFTWARE\App\*'
 
     .EXAMPLE
-        # Pretend the key doesn't exist (legacy uninstaller probes)
+        # Let the app think it deleted the key
         New-MsixPsfRegLegacyConfig -Type FakeDelete -Hive HKLM `
             -Patterns 'SOFTWARE\App\Uninstall'
 
@@ -313,6 +318,11 @@ function New-MsixPsfStartScriptConfig {
         after (endScript) the target application. Requires StartingScriptWrapper.ps1
         from PSFBinaries.zip alongside the script in the package.
 
+        The script runs under the execution policy of the PC. Windows clients
+        allow no scripts by default: the app then starts without it, and nobody
+        gets a message. See the last example for a policy of the package's own.
+        A policy that an administrator set with Group Policy comes first.
+
         See https://learn.microsoft.com/en-us/windows/msix/psf/create-shortcut-with-script-package-support-framework
 
     .PARAMETER AppId
@@ -361,6 +371,13 @@ function New-MsixPsfStartScriptConfig {
     .EXAMPLE
         # Post-exit cleanup
         New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'cleanup.ps1' -EndScript
+
+    .EXAMPLE
+        # A start script that also runs where the PC allows no scripts
+        Add-MsixPsfV2 -PackagePath app.msix -Fixups @() `
+            -AppOptions (New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'setup.ps1'),
+                        @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' } `
+            -AdditionalFiles 'C:\src\setup.ps1' -Pfx cert.pfx -PfxPassword $pw
     #>
     [OutputType([hashtable])]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
@@ -445,12 +462,318 @@ function New-MsixPsfTraceConfig {
 
 #region --- Config.json generation -----------------------------------------
 
+# Rules PSF applies to config.json that this region depends on (PsfRuntime
+# Config.cpp / main.cpp, the same in every release from v2022.07.10 on):
+#   - processes[].executable is a regular expression matched, case-sensitive,
+#     against the whole exe name without extension; the FIRST match is used.
+#   - Of the fixups in that entry only the FIRST one per DLL gets its settings.
+
+function _MsixEscapePsfProcessName {
+    # A name as an expression for PSF: an exe name in processes[].executable, or
+    # an environment variable. 'notepad++' is not a valid regular expression,
+    # and PSF stops at one. A dot matches itself.
+    [OutputType([string])]
+    param([string]$Name)
+    return $Name -replace '([+()\[\]{}^$])', '\$1'
+}
+
+function _MsixTestPsfProcessPattern {
+    # Whether PSF applies a processes[] entry to an exe name (no extension).
+    # A literal name counts too, also one that is not a valid pattern.
+    [OutputType([bool])]
+    param([string]$Pattern, [string]$Name)
+    if ($Pattern -ceq $Name) { return $true }
+    try { return [regex]::IsMatch($Name, "^(?:$Pattern)$") } catch { return $false }
+}
+
+function _MsixMergePsfNode {
+    <#
+    The settings of one fixup, given twice, as one: objects are merged key by
+    key; a list gets the items it does not have yet, and an item with the same
+    'name' (an environment variable, a DLL mapping) replaces the old one; for
+    anything else the new value wins, with a log line.
+    #>
+    param([AllowNull()] $Old, [AllowNull()] $New, [string]$Where)
+    if ($Old -is [System.Collections.IDictionary] -and $New -is [System.Collections.IDictionary]) {
+        $node = [ordered]@{}
+        foreach ($key in @($Old.Keys)) { $node[$key] = $Old[$key] }
+        foreach ($key in @($New.Keys)) {
+            if ($node.Contains($key)) { $node[$key] = _MsixMergePsfNode -Old $node[$key] -New $New[$key] -Where "$Where $key" }
+            else { $node[$key] = $New[$key] }
+        }
+        return $node
+    }
+    if ($Old -is [array] -and $New -is [array]) {
+        $list = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $Old) { $list.Add($item) }
+        foreach ($item in $New) {
+            $text = _MsixGetNodeText -Value $item
+            $at = -1
+            $same = $false
+            for ($i = 0; $i -lt $list.Count; $i++) {
+                if ((_MsixGetNodeText -Value $list[$i]) -ceq $text) { $same = $true; break }
+                if ($item -is [System.Collections.IDictionary] -and $list[$i] -is [System.Collections.IDictionary] -and
+                    $item['name'] -and $item['name'] -eq $list[$i]['name'] -and $item['architecture'] -eq $list[$i]['architecture']) { $at = $i }
+            }
+            if ($same) { continue }
+            if ($at -ge 0) {
+                Write-MsixLog -Level Info -Message "$Where '$($item['name'])' was already set; the new value replaces it."
+                $list[$at] = $item
+            } else { $list.Add($item) }
+        }
+        return , $list.ToArray()
+    }
+    if ((_MsixGetNodeText -Value $Old) -cne (_MsixGetNodeText -Value $New)) {
+        Write-MsixLog -Level Info -Message "$Where was already set; the new value replaces it."
+    }
+    return $New
+}
+
+function _MsixGetPsfFixupBaseName {
+    # 'EnvVarFixup' for EnvVarFixup.dll, EnvVarFixup64.dll or a path to either:
+    # what PSF compares when it looks up a fixup's settings.
+    [OutputType([string])]
+    param([string]$Dll)
+    return ($Dll -split '[\\/]')[-1] -replace '\.dll$', '' -replace '(?:32|64)$', ''
+}
+
+function _MsixConvertToPsfKeyPattern {
+    # PSF compares a registry key, without its hive, with a regular expression
+    # for the whole path. The path 'SOFTWARE\App\*' is not a valid one ('\A'),
+    # so PSF skips the rule. In an expression a separator is a double backslash.
+    [OutputType([string])]
+    param([string]$Pattern)
+    $isPath = $Pattern -notmatch '\\\\|^\^|^\.\*' -and $Pattern -match '\\|(?<![.\])])\*'
+    if ($isPath) { $Pattern = $Pattern.Replace('.*', '*') -replace '([\\.+?()\[\]{}^$|])', '\$1' }
+    # 'App\*' is meant as App and everything under it.
+    $Pattern = $Pattern -replace '\\\\\*$', '(\\.*)?'
+    if ($isPath) { $Pattern = $Pattern -replace '(?<!\.)\*', '.*' }
+    return $Pattern
+}
+
+function _MsixConvertToPsfMarkerKey {
+    # The expression for the key of a DeletionMarker. PSF compares it with the
+    # path of the open key, two backslashes and the rest of the path, so every
+    # separator has to match two of them, also the one after the hive.
+    [OutputType([string])]
+    param([string]$Pattern)
+    $key = [regex]::Replace(($Pattern -replace '^\^', ''), '(\\\\)(?![+*?{])|\\.', {
+        param($match)
+        if ($match.Groups[1].Success) { '\\+' } else { $match.Value }
+    })
+    if ($key.Contains('|')) { $key = "(?:$key)" }
+    return "\\*$key"
+}
+
+function _MsixConvertToPsfFixup {
+    <#
+    A fixup (from _MsixConvertToNode) with its settings in the form PSF reads.
+
+    The New-MsixPsf*Config helpers have a simpler form for three of them.
+    Versions before 0.75.7 wrote that form to config.json, where PSF ignores
+    it or does not load the fixup:
+      EnvVarFixup          a table of variables; PSF wants a list
+      RegLegacyFixups      one type for all rules, and key paths; PSF wants a
+                           list with the type in each rule, and expressions
+      DynamicLibraryFixup  relativePaths; PSF wants relativeDllPaths, and a
+                           switch that turns them on
+    Settings that are in PSF's form already are returned as they are.
+    #>
+    [OutputType([System.Collections.IDictionary])]
+    param([Parameter(Mandatory)] [System.Collections.IDictionary]$Fixup)
+    $config = $Fixup['config']
+    if ($config -isnot [System.Collections.IDictionary]) { return $Fixup }
+    $base = _MsixGetPsfFixupBaseName -Dll $Fixup['dll']
+
+    if ($base -eq 'EnvVarFixup' -and $config['envVars'] -is [System.Collections.IDictionary]) {
+        # The name is an expression too. PSF skips a variable without useregistry.
+        $table = $config['envVars']
+        $config['envVars'] = @(foreach ($name in @($table.PSBase.Keys)) {
+            [ordered]@{ name = _MsixEscapePsfProcessName -Name $name; value = [string]$table[$name]; useregistry = 'false' }
+        })
+    }
+
+    if ($base -eq 'DynamicLibraryFixup' -and $config['relativePaths']) {
+        $config['forcePackageDllUse'] = $true
+        $config['relativeDllPaths'] = @(foreach ($path in @($config['relativePaths'])) {
+            $path['filepath'] = ([string]$path['filepath']).Replace('/', '\').TrimStart('\')
+            $path
+        })
+        $config.Remove('relativePaths')
+    }
+
+    if ($base -eq 'RegLegacyFixups' -and $config['remediation']) {
+        # PSF compares these names case-sensitively.
+        $names = @{}
+        foreach ($name in 'ModifyKeyAccess', 'FakeDelete', 'DeletionMarker', 'HKLM2HKCU',
+                          'Full2RW', 'Full2R', 'Full2MaxAllowed', 'RW2R', 'RW2MaxAllowed') { $names[$name] = $name }
+        $rules = foreach ($rule in @($config['remediation'])) {
+            if ($rule['type']) { $rule; continue }
+            $type = [string]$config['type']
+            if ($names[$type]) { $type = $names[$type] }
+            $patterns = @(foreach ($pattern in @($rule['patterns'])) { _MsixConvertToPsfKeyPattern -Pattern $pattern })
+            switch ($type) {
+                'HKLM2HKCU' {
+                    if (@($patterns | Where-Object { $_ -ne '.*' })) {
+                        Write-MsixLog -Level Warning -Message "PSF redirects every write to HKLM for Hklm2Hkcu, not only: $(@($rule['patterns']) -join ', ')"
+                    }
+                    [ordered]@{ type = $type; hive = $rule['hive'] }
+                }
+                'DeletionMarker' {
+                    # The key is an expression; the patterns are for the names of values.
+                    foreach ($pattern in $patterns) {
+                        [ordered]@{ type = $type; hive = $rule['hive']; key = _MsixConvertToPsfMarkerKey -Pattern $pattern; patterns = @() }
+                    }
+                }
+                default {
+                    $new = [ordered]@{ type = $type; hive = $rule['hive']; patterns = $patterns }
+                    if ($rule['access']) {
+                        $new['access'] = $names[[string]$rule['access']]
+                        if (-not $new['access']) {
+                            $new['access'] = $rule['access']
+                            Write-MsixLog -Level Warning -Message "PSF does not know the RegLegacyFixups access '$($rule['access'])'; the rule does nothing."
+                        }
+                    }
+                    $new
+                }
+            }
+        }
+        $Fixup['config'] = @([ordered]@{ remediation = @($rules) })
+    }
+    return $Fixup
+}
+
+function _MsixMergePsfFixup {
+    # The fixups of one process, with one entry per DLL.
+    param([AllowNull()] [object[]]$Old, [AllowNull()] [object[]]$New)
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($fixup in @($Old) + @($New)) {
+        if ($null -eq $fixup) { continue }
+        $base = _MsixGetPsfFixupBaseName -Dll $fixup['dll']
+        $known = $list | Where-Object { (_MsixGetPsfFixupBaseName -Dll $_['dll']) -eq $base } | Select-Object -First 1
+        if (-not $known) { $list.Add((_MsixConvertToNode -Value $fixup)); continue }
+        if ($null -eq $fixup['config']) { continue }
+        if ($null -eq $known['config']) { $known['config'] = $fixup['config'] }
+        else { $known['config'] = _MsixMergePsfNode -Old $known['config'] -New $fixup['config'] -Where $base }
+    }
+    return , $list.ToArray()
+}
+
+function _MsixBuildPsfConfig {
+    <#
+    The contents of a PSF config.json as an ordered dictionary, for a package
+    without PSF (-Config $null) and for one that has it. Everything already in
+    -Config stays, including settings this module does not know.
+
+    -App holds one object per Application PSF starts: Id, and Executable, the
+    program's package-relative path.
+    #>
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [AllowNull()] $Config,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]]$App,
+        [AllowNull()] [AllowEmptyCollection()] [hashtable[]]$Fixups,
+        [string]$WorkingDirectory,
+        [hashtable[]]$AppOptions
+    )
+
+    $result = [ordered]@{ applications = @(); processes = @() }
+    $existing = _MsixConvertToNode -Value $Config
+    if ($existing) { foreach ($key in @($existing.Keys)) { $result[$key] = $existing[$key] } }
+
+    $entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @($result['applications'])) { if ($null -ne $entry) { $entries.Add($entry) } }
+    $processes = [System.Collections.Generic.List[object]]::new()
+    foreach ($process in @($result['processes'])) {
+        if ($null -eq $process) { continue }
+        if ($process['fixups']) {
+            $process['fixups'] = @(foreach ($fixup in @($process['fixups'])) {
+                if ($null -eq $fixup) { continue }
+                $before = _MsixGetNodeText -Value $fixup
+                $fixup = _MsixConvertToPsfFixup -Fixup $fixup
+                if ((_MsixGetNodeText -Value $fixup) -cne $before) {
+                    Write-MsixLog -Level Warning -Message "The settings of $($fixup['dll']) for '$($process['executable'])' were in a form that PSF does not read. They are corrected, so this fixup starts to work now: test the app again."
+                }
+                $fixup
+            })
+        }
+        $processes.Add($process)
+    }
+    $newFixups = @(foreach ($fixup in @($Fixups)) { if ($null -ne $fixup) { _MsixConvertToPsfFixup -Fixup (_MsixConvertToNode -Value $fixup) } })
+
+    # ── applications[]: what the launcher starts, and how ─────────────────
+    foreach ($item in $App) {
+        $entry = $entries | Where-Object { $_['id'] -eq $item.Id } | Select-Object -First 1
+        if (-not $entry) {
+            $entry = [ordered]@{ id = $item.Id; executable = ([string]$item.Executable).Replace('\', '/') }
+            $entries.Add($entry)
+        }
+        if ($WorkingDirectory) { $entry['workingDirectory'] = $WorkingDirectory }
+    }
+    foreach ($option in @($AppOptions)) {
+        if (-not $option) { continue }
+        $isScript = $option['kind'] -in 'startScript', 'endScript'
+        $id = if ($isScript) { $option['appId'] } else { $option['id'] }
+        if (-not $id) { continue }
+        $entry = $entries | Where-Object { $_['id'] -eq $id } | Select-Object -First 1
+        if (-not $entry) {
+            Write-MsixLog -Level Warning -Message "PSF options for Application '$id' are not used: PSF starts no Application with that Id in this package ($(@($entries | ForEach-Object { $_['id'] }) -join ', '))."
+            continue
+        }
+        if ($isScript) {
+            $kind = if ($option['kind'] -eq 'endScript') { 'endScript' } else { 'startScript' }
+            $entry[$kind] = _MsixConvertToNode -Value $option['block']
+            continue
+        }
+        if ($option['arguments'])        { $entry['arguments']        = $option['arguments'] }
+        if ($option['workingDirectory']) { $entry['workingDirectory'] = $option['workingDirectory'] }
+        # A launcher setting this module has no parameter for. Never an empty
+        # one: with "startScript": null in config.json PSF does not start the app.
+        foreach ($key in @($option.PSBase.Keys)) {
+            if ($key -in 'id', 'executable', 'arguments', 'workingDirectory' -or $null -eq $option[$key]) { continue }
+            $entry[$key] = _MsixConvertToNode -Value $option[$key]
+        }
+    }
+
+    # ── processes[]: which fixups load in which program ───────────────────
+    foreach ($item in $App) {
+        $name  = ((([string]$item.Executable) -split '[\\/]')[-1]) -replace '\.[^.]*$', ''
+        $own   = _MsixEscapePsfProcessName -Name $name
+        $match = -1
+        for ($i = 0; $i -lt $processes.Count; $i++) {
+            if (_MsixTestPsfProcessPattern -Pattern $processes[$i]['executable'] -Name $name) { $match = $i; break }
+        }
+        if ($match -lt 0) {
+            $processes.Add([ordered]@{ executable = $own; fixups = _MsixMergePsfFixup -Old @() -New $newFixups })
+            continue
+        }
+        $process = $processes[$match]
+        $merged = _MsixMergePsfFixup -Old $process['fixups'] -New $newFixups
+        if ($process['executable'] -cin $name, $own) {
+            $process['executable'] = $own
+            $process['fixups'] = $merged
+        } elseif ($newFixups.Count -gt 0) {
+            # A pattern that covers more programs, such as '.*'. An entry after
+            # it would never be used, so this program gets its own before it.
+            $processes.Insert($match, [ordered]@{ executable = $own; fixups = $merged })
+        }
+    }
+
+    $result['applications'] = $entries.ToArray()
+    $result['processes']    = $processes.ToArray()
+    return $result
+}
+
 function New-MsixPsfConfig {
     <#
     .SYNOPSIS
         Generates a complete PSF config.json string from a manifest, fixups, and
         optional per-application options (arguments, workingDirectory, startScript,
         endScript).
+    .DESCRIPTION
+        Every Application with an Executable gets an applications[] entry and a
+        processes[] entry with all -Fixups. PSF uses one fixups[] entry per DLL,
+        so several fixups for the same DLL are merged into one.
     .PARAMETER AppOptions
         Hashtables produced by New-MsixPsfArgument and New-MsixPsfStartScriptConfig.
         Each is merged into the matching application entry by AppId.
@@ -473,50 +796,12 @@ function New-MsixPsfConfig {
         [hashtable[]]$AppOptions
     )
 
-    $apps = @($Manifest.Package.Applications.Application | Where-Object { $null -ne $_ })
-
-    # Index AppOptions by app id and kind so we can merge into entries
-    $argsById   = @{}
-    $startById  = @{}
-    $endById    = @{}
-    foreach ($opt in @($AppOptions)) {
-        if (-not $opt) { continue }
-        if ($opt.kind -eq 'startScript') { $startById[$opt.appId] = $opt.block; continue }
-        if ($opt.kind -eq 'endScript')   { $endById[$opt.appId]   = $opt.block; continue }
-        # Otherwise treat as arguments hashtable from New-MsixPsfArgument
-        if ($opt.id) { $argsById[$opt.id] = $opt }
-    }
-
-    $appEntries = foreach ($app in $apps) {
-        $entry = [ordered]@{
-            id         = $app.Id
-            executable = $app.GetAttribute('Executable').Replace('\', '/')
-        }
-        if ($WorkingDirectory) { $entry['workingDirectory'] = $WorkingDirectory }
-
-        if ($argsById.ContainsKey($app.Id)) {
-            $a = $argsById[$app.Id]
-            if ($a.arguments)        { $entry['arguments']        = $a.arguments }
-            if ($a.workingDirectory) { $entry['workingDirectory'] = $a.workingDirectory }
-        }
-        if ($startById.ContainsKey($app.Id)) { $entry['startScript'] = $startById[$app.Id] }
-        if ($endById.ContainsKey($app.Id))   { $entry['endScript']   = $endById[$app.Id] }
-        $entry
-    }
-
-    # One process block per application, all sharing the same fixup set
-    $processEntries = foreach ($app in $apps) {
-        $exeName = $app.GetAttribute('Executable').Split('\')[-1] -replace '\.exe$', ''
-        [ordered]@{
-            executable = $exeName
-            fixups     = [array]$Fixups
-        }
-    }
-
-    return [ordered]@{
-        applications = [array]$appEntries
-        processes    = [array]$processEntries
-    } | ConvertTo-Json -Depth 15
+    $apps = @(foreach ($node in @($Manifest.Package.Applications.Application | Where-Object { $null -ne $_ })) {
+        if (-not $node.GetAttribute('Executable')) { continue }
+        [pscustomobject]@{ Id = $node.GetAttribute('Id'); Executable = $node.GetAttribute('Executable') }
+    })
+    return _MsixBuildPsfConfig -Config $null -App $apps -Fixups $Fixups `
+        -WorkingDirectory $WorkingDirectory -AppOptions $AppOptions | ConvertTo-Json -Depth 15
 }
 
 #endregion
@@ -533,6 +818,18 @@ function Add-MsixPsfV2 {
         generates a valid config.json, updates the AppxManifest to point each
         Application at the correct PsfLauncher, repacks, and re-signs.
 
+        Every Application with an Executable gets its own launcher, 32-bit or
+        64-bit to match its program. The PSF files go next to the programs, or
+        in the package root when the programs are in different folders or the
+        app has a config.json of its own (PSF would read that one). In a
+        package with several Applications, a Chromium-based one is left out
+        with a warning: PSF breaks the start of such a program.
+
+        On a package that already has PSF, the new settings are added to the
+        existing config.json: fixups per DLL, start scripts, arguments and
+        working directory per Application Id. Where both have a value, the new
+        one is used.
+
     .PARAMETER PackagePath
         Path to the .msix file to modify (modified in-place).
 
@@ -544,16 +841,20 @@ function Add-MsixPsfV2 {
         Defaults to the 'psf' subfolder under the module tools root.
 
     .PARAMETER WorkingDirectory
-        Optional package-relative working directory written to config.json.
+        Optional package-relative working directory written to config.json, for
+        every Application. New-MsixPsfArgument sets it for one.
 
     .PARAMETER AppOptions
         Hashtables produced by New-MsixPsfArgument or
         New-MsixPsfStartScriptConfig. Merged into the matching application
-        entry in config.json by AppId.
+        entry in config.json by AppId. Another setting of PSF's launcher goes in
+        a hashtable with the Application's id, such as
+        @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }.
 
     .PARAMETER AdditionalFiles
-        Extra files to copy into the package's app folder before repack
-        (e.g. a .ps1 referenced by a startScript, a .lnk, icon files).
+        Extra files to copy into the package before repack, next to the first
+        Application's program (e.g. a .ps1 referenced by a startScript, a .lnk,
+        icon files). A start script can be named by its file name alone.
 
     .PARAMETER OutputPath
         Write the repacked package here instead of overwriting -PackagePath.
@@ -564,7 +865,8 @@ function Add-MsixPsfV2 {
         Invoke-MsixSigning. Alias: -NoSign.
 
     .PARAMETER Pfx
-        Path to PFX certificate for signing. Omit to use the machine store.
+        Path to PFX certificate for signing. Omit to sign with the publisher's
+        certificate from the certificate store.
 
     .PARAMETER PfxPassword
         SecureString password for the PFX file (required when -Pfx is
@@ -607,9 +909,9 @@ function Add-MsixPsfV2 {
         Invoke-MsixSigning -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 
     .NOTES
-        Idempotent: re-running with the same fixup set merges new fixups
-        into the existing config.json by DLL name rather than rewriting
-        applications[] to reference PsfLauncher recursively.
+        Idempotent: re-running with the same settings changes nothing in
+        config.json, and an Application that already starts PsfLauncher keeps
+        its launcher and its program.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -640,8 +942,9 @@ function Add-MsixPsfV2 {
     $toolsRoot = Get-MsixToolsRoot
     if (-not $PsfSourcePath) { $PsfSourcePath = Join-Path -Path $toolsRoot -ChildPath 'psf' }
 
-    $fileinfo = Get-Item -LiteralPath $PackagePath
-    $workspace = New-MsixWorkspace -PackageName $fileinfo.BaseName
+    $fileinfo     = Get-Item -LiteralPath $PackagePath
+    $repackTarget = if ($OutputPath) { $OutputPath } else { $fileinfo.FullName }
+    $workspace    = New-MsixWorkspace -PackageName $fileinfo.BaseName
 
     try {
         Write-MsixLog -Level Info -Message "Unpacking: $($fileinfo.FullName)"
@@ -650,212 +953,164 @@ function Add-MsixPsfV2 {
 
         $null = Test-MsixManifest -Path "$workspace\AppxManifest.xml"
         [xml]$manifest = Get-MsixManifest -Path "$workspace\AppxManifest.xml"
-        $apps = @(Get-MsixManifestApplication $manifest)
 
-        # Determine bitness from first app's executable path
-        $firstExe  = $apps[0].GetAttribute('Executable')
-        if (-not $firstExe) {
-            # Fallback: scan workspace for the first .exe that isn't a PSF launcher
-            $firstExe = Get-ChildItem -LiteralPath $workspace -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Name -notmatch '^Psf' } |
-                        Select-Object -First 1 |
-                        ForEach-Object { $_.FullName.Substring($workspace.Length + 1) }
-            Write-MsixLog -Level Warning -Message "Application Executable attribute was empty; resolved via scan: $firstExe"
-        }
-        $is64      = $firstExe -match 'x64|ProgramFilesX64'
-        $bitSuffix = if ($is64) { '64' } else { '32' }
+        # --- Work out the whole change first; nothing is written yet ---
+        $layout    = _MsixGetPsfLayout -Workspace $workspace -Manifest $manifest
+        $psfPrefix = if ($layout.Folder) { "$($layout.Folder)\" } else { '' }
+        $newApps   = @($layout.Apps | Where-Object { -not $_.Launcher })
 
-        # Resolve the subfolder that contains the first app's executable
-        $relDir    = if ($firstExe -and $firstExe.Contains('\')) { $firstExe.Substring(0, $firstExe.LastIndexOf('\')) } else { '' }
-        $appFolder = if ($relDir) { Join-Path -Path $workspace -ChildPath $relDir } else { $workspace }
-
-        # --- config.json (placed alongside the app executable) ---
-        $configPath = Join-Path -Path $appFolder -ChildPath 'config.json'
-
-        # Detect re-injection: manifest already points to a PsfLauncher, which means
-        # a previous Add-MsixPsfV2 run already set up the launcher → real executable
-        # mapping. Re-generating config from the manifest would make applications[] and
-        # processes[] reference PsfLauncher instead of the original exe. Merge instead.
-        $psfLauncherRx = [regex]'[/\\]PsfLauncher\d+(?:_\d+)?\.exe$'
-        $isPsfPresent  = $apps | Where-Object { $psfLauncherRx.IsMatch($_.GetAttribute('Executable')) } |
-                         Select-Object -First 1
-
-        if ($isPsfPresent -and (Test-Path -LiteralPath $configPath)) {
-            # Merge mode: read existing config, append new fixups to each process entry
-            $existingCfg  = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            $existingApps = @($existingCfg.applications)
-
-            # Build a map of process entries keyed by executable name
-            $procMap = [ordered]@{}
-            foreach ($p in @($existingCfg.processes)) {
-                $procFixups = [System.Collections.Generic.List[object]]::new()
-                foreach ($fixup in @($p.fixups)) {
-                    $procFixups.Add($fixup)
-                }
-                $procMap[$p.executable] = $procFixups
-            }
-
-            # For each application in the existing config, ensure a process entry exists
-            # and append any new fixups that are not already present (deduplicate by dll name)
-            foreach ($appEntry in $existingApps) {
-                $exeName = ($appEntry.executable -split '[/\\]')[-1] -replace '\.exe$', ''
-                # $procMap is [ordered]@{} = OrderedDictionary, which has .Contains()
-                # for key lookup — NOT .ContainsKey() (that's Hashtable/Dictionary).
-                # This branch only runs when the package ALREADY has PSF (merge
-                # mode), which is why non-PSF packages never hit it.
-                if (-not $procMap.Contains($exeName)) {
-                    $procMap[$exeName] = [System.Collections.Generic.List[object]]::new()
-                }
-                $existingDlls = @($procMap[$exeName] | ForEach-Object { $_.dll })
-                foreach ($fixup in $Fixups) {
-                    if ($fixup.dll -notin $existingDlls) {
-                        $procMap[$exeName].Add($fixup)
-                    }
-                }
-            }
-
-            $mergedProcs = @($procMap.GetEnumerator() | ForEach-Object {
-                [ordered]@{ executable = $_.Key; fixups = [array]$_.Value }
-            })
-
-            $mergedJson = [ordered]@{
-                applications = $existingApps
-                processes    = $mergedProcs
-            } | ConvertTo-Json -Depth 15
-
-            if ($PSCmdlet.ShouldProcess($configPath, 'Merge PSF config.json')) {
-                # No BOM: the PSF runtime parses this at every app launch, and
-                # '-Encoding utf8' emitted a BOM on 5.1 but not 7 (issue #146).
-                _MsixWriteUtf8 -Path $configPath -Text $mergedJson
-                Write-MsixLog -Level Info -Message "PSF config merged (fixup(s) added to existing config): $configPath"
-            }
-        } else {
-            # Fresh injection: generate config.json from manifest
-            $psfJson = New-MsixPsfConfig -Manifest $manifest `
-                                          -Fixups $Fixups `
-                                          -WorkingDirectory $WorkingDirectory `
-                                          -AppOptions $AppOptions
-
-            if ($PSCmdlet.ShouldProcess($configPath, 'Write PSF config.json')) {
-                _MsixWriteUtf8 -Path $configPath -Text $psfJson
-                Write-MsixLog -Level Info -Message "PSF config written: $configPath"
-            }
+        # One launcher per Application: PsfLauncher64.exe, then PsfLauncher64_2.exe, ...
+        $launchers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($app in $layout.Apps) { if ($app.Launcher) { [void]$launchers.Add($app.Launcher) } }
+        foreach ($app in $newApps) {
+            $number = 1
+            do {
+                $suffix = if ($number -gt 1) { "_$number" } else { '' }
+                $app.Launcher = "${psfPrefix}PsfLauncher$($app.Bits)$suffix.exe"
+                $number++
+            } until ($launchers.Add($app.Launcher))
         }
 
-        Test-MsixPsfConfig -Path $configPath
-
-        # --- Copy PSF runtime binaries ---
-        $runtimeFiles = @(
-            "PsfLauncher$bitSuffix.exe",
-            "PsfRuntime$bitSuffix.dll",
-            "PsfRunDll$bitSuffix.exe"
-        )
-        foreach ($f in $runtimeFiles) {
-            $src = Join-Path -Path $PsfSourcePath -ChildPath $f
-            if (Test-Path -LiteralPath $src) {
-                if ($PSCmdlet.ShouldProcess($src, "Copy PSF runtime")) {
-                    Copy-Item -LiteralPath $src -Destination $appFolder -Force
-                    Write-MsixLog -Level Debug -Message "Copied: $f"
-                }
-            } else {
-                Write-MsixLog -Level Warning -Message "PSF runtime not found: $src"
+        # The PSF files, as package path -> file name in $PsfSourcePath. Files a
+        # package already has are replaced too, so they are all one version.
+        $psfFiles = [ordered]@{}
+        foreach ($app in $layout.Apps) {
+            $bits = if ($app.Launcher -match 'PsfLauncher(32|64)') { $Matches[1] } else { $app.Bits }
+            $psfFiles[$app.Launcher] = "PsfLauncher$bits.exe"
+            # The launcher itself loads the runtime from its own folder.
+            $psfFiles[($app.Launcher -replace '[^\\]*$', '') + "PsfRuntime$bits.dll"] = "PsfRuntime$bits.dll"
+        }
+        $programBits = @($layout.Apps | ForEach-Object { $_.Bits } | Sort-Object -Unique)
+        foreach ($bits in $programBits) {
+            $psfFiles["${psfPrefix}PsfRuntime$bits.dll"] = "PsfRuntime$bits.dll"
+            $psfFiles["${psfPrefix}PsfRunDll$bits.exe"]  = "PsfRunDll$bits.exe"
+        }
+        foreach ($name in @($psfFiles.Values | Sort-Object -Unique)) {
+            if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath $name) -PathType Leaf) { continue }
+            if ($newApps.Count -gt 0 -and $name -notlike 'PsfRunDll*') {
+                throw "PSF file '$name' is not in '$PsfSourcePath', and the app cannot start without it. Run Install-MsixPsfBinary, or pass -PsfSourcePath."
             }
+            Write-MsixLog -Level Warning -Message "PSF runtime not found: $(Join-Path -Path $PsfSourcePath -ChildPath $name)"
+            foreach ($target in @($psfFiles.Keys | Where-Object { $psfFiles[$_] -eq $name })) { $psfFiles.Remove($target) }
         }
 
-        # --- Copy fixup DLLs (strip bit suffix for package naming) ---
-        foreach ($fixup in $Fixups) {
-            $dllName = $fixup.dll                           # e.g. FileRedirectionFixup.dll
-            $dllBase = $dllName -replace '\.dll$', ''      # e.g. FileRedirectionFixup
-            $meta    = $script:PsfFixupRegistry[$dllBase]
-
-            if ($meta -and $meta.HasBitSuffix) {
-                $src = Join-Path -Path $PsfSourcePath -ChildPath "${dllBase}${bitSuffix}.dll"
-            } else {
-                $src = Join-Path -Path $PsfSourcePath -ChildPath $dllName
+        # Extra files (a start script, a .lnk, icons) go next to the first program.
+        $programFolder = _MsixGetPsfProgramFolder -Executable $layout.Apps[0].Executable -Default $layout.Folder
+        $extraFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $extraSources = @(foreach ($extra in @($AdditionalFiles)) {
+            if (-not $extra) { continue }
+            if (-not (Test-Path -LiteralPath $extra)) {
+                Write-MsixLog -Level Warning -Message "Additional file not found: $extra"
+                continue
             }
+            [void]$extraFiles.Add("$programFolder\$([IO.Path]::GetFileName($extra))".TrimStart('\'))
+            $extra
+        })
 
-            if (Test-Path -LiteralPath $src) {
-                if ($PSCmdlet.ShouldProcess($src, "Copy fixup DLL")) {
-                    Copy-Item -LiteralPath $src -Destination (Join-Path -Path $appFolder -ChildPath $dllName) -Force
-                    Write-MsixLog -Level Debug -Message "Fixup copied: $dllName"
-                }
-            } else {
-                Write-MsixLog -Level Warning -Message "Fixup DLL not found: $src"
-            }
-        }
-
-        # --- Optional extra files (e.g. start scripts, .lnk, icons) ---
-        if ($AdditionalFiles) {
-            foreach ($extra in $AdditionalFiles) {
-                if (Test-Path -LiteralPath $extra) {
-                    Copy-Item -LiteralPath $extra -Destination $appFolder -Force
-                    Write-MsixLog -Level Debug -Message "Extra file copied: $extra"
-                } else {
-                    Write-MsixLog -Level Warning -Message "Additional file not found: $extra"
-                }
+        # --- config.json ---
+        $config = _MsixBuildPsfConfig -Config $layout.Config -App $layout.Apps -Fixups $Fixups `
+                      -WorkingDirectory $WorkingDirectory -AppOptions $AppOptions
+        $hasScript = $false
+        foreach ($app in $layout.Apps) {
+            $entry = $config['applications'] | Where-Object { $_['id'] -eq $app.Id } | Select-Object -First 1
+            foreach ($kind in 'startScript', 'endScript') {
+                $block = $entry[$kind]
+                if (-not $block -or -not $block['scriptPath']) { continue }
+                $hasScript = $true
+                $block['scriptPath'] = _MsixResolvePsfScriptPath -Workspace $workspace -ScriptPath $block['scriptPath'] `
+                    -WorkingDirectory $entry['workingDirectory'] -PackageFile $extraFiles `
+                    -Folder $programFolder, (_MsixGetPsfProgramFolder -Executable $app.Executable -Default $layout.Folder)
             }
         }
+        $configPath = [IO.Path]::Combine($workspace, $layout.Folder, 'config.json')
+        $configJson = $config | ConvertTo-Json -Depth 15
+        _MsixAssertPsfConfig -Json $configJson
 
-        # Always ship StartingScriptWrapper.ps1 if any app uses startScript/endScript
-        $needsWrapper = @($AppOptions) | Where-Object { $_.kind -in 'startScript','endScript' }
-        if ($needsWrapper) {
-            $wrapper = Join-Path -Path $PsfSourcePath -ChildPath 'StartingScriptWrapper.ps1'
-            if (Test-Path -LiteralPath $wrapper) {
-                Copy-Item -LiteralPath $wrapper -Destination $appFolder -Force
-                Write-MsixLog -Level Debug -Message "StartingScriptWrapper.ps1 copied"
+        # The launcher runs every script through this wrapper.
+        if ($hasScript) {
+            if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath 'StartingScriptWrapper.ps1') -PathType Leaf) {
+                $psfFiles["${psfPrefix}StartingScriptWrapper.ps1"] = 'StartingScriptWrapper.ps1'
             } else {
                 Write-MsixLog -Level Warning -Message "StartingScriptWrapper.ps1 not found in $PsfSourcePath"
             }
         }
 
-        # --- Update manifest: point each Application at PsfLauncher ---
-        # Skip when PSF is already present — launcher is already wired in the manifest.
-        if ($isPsfPresent) {
-            Write-MsixLog -Level Info -Message 'PSF already present; skipping manifest launcher update.'
-        } else {
-            $i = 0
-            foreach ($app in $apps) {
-                $i++
-                # App 1 → PsfLauncher64.exe, App 2+ → PsfLauncher64_2.exe, etc.
-                if ($i -eq 1) {
-                    $launcherName = "PsfLauncher$bitSuffix.exe"
+        # --- Fixup DLLs, for every bitness the programs need ---
+        # They keep the 32/64 in their name. config.json says 'X.dll', and PSF
+        # looks for that name at the package root only; the name it looks for in
+        # every folder is X32.dll or X64.dll.
+        $oldFixups = [System.Collections.Generic.List[string]]::new()
+        $fixupBases = @($config['processes'] | ForEach-Object { $_['fixups'] } | Where-Object { $_ } |
+            ForEach-Object { _MsixGetPsfFixupBaseName -Dll $_['dll'] } | Sort-Object -Unique)
+        foreach ($base in $fixupBases) {
+            foreach ($bits in $programBits) {
+                if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll") -PathType Leaf) {
+                    $psfFiles["$psfPrefix$base$bits.dll"] = "$base$bits.dll"
+                    $oldFixups.Add("$psfPrefix$base.dll")
+                } elseif (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base.dll") -PathType Leaf) {
+                    $psfFiles["$psfPrefix$base.dll"] = "$base.dll"
                 } else {
-                    $launcherName = "PsfLauncher${bitSuffix}_$i.exe"
-                    Copy-Item -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "PsfLauncher$bitSuffix.exe") `
-                              -Destination (Join-Path -Path $appFolder -ChildPath $launcherName) -Force
+                    Write-MsixLog -Level Warning -Message "Fixup DLL not found: $(Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll")"
                 }
-
-                $oldExe  = $app.GetAttribute('Executable')
-                $oldLeaf = $oldExe.Split('\')[-1]
-                $newExe  = $oldExe -replace [regex]::Escape($oldLeaf), $launcherName
-                $app.SetAttribute('Executable', $newExe)
-
-                # Note: we intentionally do NOT touch any existing
-                # windows.appExecutionAlias extension here. The alias
-                # inherits its launch target from the parent Application's
-                # Executable attribute when the Extension itself omits
-                # Executable/EntryPoint. Setting Executable on the alias
-                # Extension without also setting EntryPoint is a schema
-                # violation ("The attribute EntryPoint must be specified
-                # if the attribute Executable on the Extension element is
-                # specified"). An earlier sync block set only Executable
-                # and produced exactly that MakeAppx error every time PSF
-                # ran on a package that already had an alias declared
-                # (e.g. one added by Invoke-MsixAutoFixFromAnalysis's
-                # AppExecutionAlias stage).
-            }
-
-            if ($PSCmdlet.ShouldProcess("$workspace\AppxManifest.xml", 'Save updated manifest')) {
-                Save-MsixManifest -Manifest $manifest -Path "$workspace\AppxManifest.xml"
             }
         }
+
+        $names = "Application $(@($layout.Apps | ForEach-Object { "'$($_.Id)'" }) -join ', ')"
+        $what  = if ($fixupBases.Count -gt 0) { "$($fixupBases -join ', ')" } else { 'no fixups' }
+        if (-not $PSCmdlet.ShouldProcess($repackTarget, "Add PSF ($what) to $names")) { return }
+
+        # --- Write the files ---
+        foreach ($target in @($psfFiles.Keys)) {
+            Copy-Item -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath $psfFiles[$target]) `
+                      -Destination (Join-Path -Path $workspace -ChildPath $target) -Force -Confirm:$false
+            Write-MsixLog -Level Debug -Message "Copied: $target"
+        }
+        foreach ($old in $oldFixups) {
+            # Module versions before 0.75.7 dropped the 32/64. At the package root PSF would still load that copy first.
+            $path = Join-Path -Path $workspace -ChildPath $old
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -Confirm:$false }
+        }
+        foreach ($extra in $extraSources) {
+            Copy-Item -LiteralPath $extra -Destination ([IO.Path]::Combine($workspace, $programFolder)) -Force -Confirm:$false
+            Write-MsixLog -Level Debug -Message "Extra file copied: $extra"
+        }
+
+        # No BOM: the PSF runtime parses this at every app launch, and
+        # '-Encoding utf8' emitted a BOM on 5.1 but not 7 (issue #146).
+        _MsixWriteUtf8 -Path $configPath -Text $configJson
+        if ($layout.ConfigPath) {
+            if ($layout.ConfigPath -ne $configPath) { Remove-Item -LiteralPath $layout.ConfigPath -Force -Confirm:$false }
+            Write-MsixLog -Level Info -Message "PSF config merged (added to existing config): $configPath"
+        } else {
+            Write-MsixLog -Level Info -Message "PSF config written: $configPath"
+        }
+
+        # --- Manifest: each new Application starts its launcher ---
+        foreach ($app in $newApps) {
+            $app.Node.SetAttribute('Executable', $app.Launcher)
+            Write-MsixLog -Level Info -Message "Application '$($app.Id)' starts '$($app.Executable)' through $($app.Launcher)"
+
+            # Note: we intentionally do NOT touch any existing
+            # windows.appExecutionAlias extension here. The alias
+            # inherits its launch target from the parent Application's
+            # Executable attribute when the Extension itself omits
+            # Executable/EntryPoint. Setting Executable on the alias
+            # Extension without also setting EntryPoint is a schema
+            # violation ("The attribute EntryPoint must be specified
+            # if the attribute Executable on the Extension element is
+            # specified"). An earlier sync block set only Executable
+            # and produced exactly that MakeAppx error every time PSF
+            # ran on a package that already had an alias declared
+            # (e.g. one added by Invoke-MsixAutoFixFromAnalysis's
+            # AppExecutionAlias stage).
+        }
+        if ($newApps.Count -gt 0) { Save-MsixManifest -Manifest $manifest -Path "$workspace\AppxManifest.xml" }
 
         # --- Atomic repack-sign-move (issue #40) ---
         # Pack to a scratch path, sign at scratch, Move-Item to the target
         # only on success. A signing failure must NEVER leave the user with
         # an unsigned modified copy of their signed package.
-        $repackTarget = if ($OutputPath) { $OutputPath } else { $fileinfo.FullName }
-        $scratch      = Join-Path -Path $env:TEMP -ChildPath ("msix-psfv2-{0}{1}" -f ([guid]::NewGuid().ToString('N').Substring(0,8)), ([System.IO.Path]::GetExtension($repackTarget)))
+        $scratch = Join-Path -Path $env:TEMP -ChildPath ("msix-psfv2-{0}{1}" -f ([guid]::NewGuid().ToString('N').Substring(0,8)), ([System.IO.Path]::GetExtension($repackTarget)))
         Write-MsixLog -Level Info -Message "Repacking (via scratch): $repackTarget"
         $packOk = $false
         try {
@@ -865,37 +1120,58 @@ function Add-MsixPsfV2 {
             if ($SkipSigning) {
                 Write-MsixLog -Level Info -Message "Skipping signing (use Invoke-MsixSigning later, or chain another PSF call)."
             } else {
-                Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+                _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
             }
-            Move-Item -LiteralPath $scratch -Destination $repackTarget -Force
+            Move-Item -LiteralPath $scratch -Destination $repackTarget -Force -Confirm:$false
         } catch {
             if ($packOk -and $UnsignedOutputPath) {
                 _MsixPreserveUnsigned -Scratch $scratch -Destination $UnsignedOutputPath
             }
             throw
         } finally {
-            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+            _MsixRemoveScratch -Path $scratch
         }
 
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
     }
 }
 
 #endregion
 
-#region PSF config lookup -----------------------------------------------------
+#region PSF config lookup and layout ------------------------------------------
 
-function _MsixGetPsfTargetExecutable {
+function _MsixTestPsfLauncherPath {
+    # Whether a manifest Executable is a PSF launcher: PsfLauncher64.exe,
+    # PsfLauncher32.exe or a numbered copy for a further Application
+    # (PsfLauncher64_2.exe), in a folder or at the package root.
+    [OutputType([bool])]
+    param([string]$Path)
+    return $Path -match '(?:^|[\\/])PsfLauncher\d*(?:_\d+)?\.exe$'
+}
+
+function _MsixReadPsfConfig {
+    # The parsed config.json when it is one of PSF's: an 'applications' list
+    # with an id and an executable. $null for any other file: many apps have a
+    # config.json of their own.
+    param([string]$Path)
+    # ReadAllText, not Get-Content: Windows PowerShell 5.1 reads UTF-8 without
+    # a byte-order mark as ANSI, and this text is written back on a merge.
+    try { $config = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if (-not $config -or -not $config.PSObject.Properties['applications']) { return $null }
+    if (-not @($config.applications | Where-Object { $_ -and $_.id -and $_.executable }).Count) { return $null }
+    return $config
+}
+
+function _MsixFindPsfConfig {
     <#
-    The program a PSF launcher starts for one Application, from the package's
-    PSF config.json (applications[].id -> .executable), as a package-relative
-    path with backslashes, or $null when no config maps the Application.
-    Looks at the config.json next to the launcher first (where Add-MsixPsfV2
-    writes it), then the one at the package root, then any other config.json
-    that has an 'applications' list. A config that does not parse is skipped.
+    The PSF config.json that maps an Application to its real program: Path,
+    Config (parsed) and Entry (its applications[] item), or $null when no
+    config does. Looks where PSF looks, in the same order: the package root,
+    the launcher's folder, then any other folder. PSF takes the first
+    config.json it finds; a file that is not a PSF config is skipped here.
     #>
-    [OutputType([string])]
+    [OutputType([pscustomobject])]
     param(
         [string]$Workspace,
         [string]$LauncherPath,
@@ -903,30 +1179,289 @@ function _MsixGetPsfTargetExecutable {
     )
     if (-not $Workspace -or -not $AppId -or -not (Test-Path -LiteralPath $Workspace -PathType Container)) { return $null }
 
-    $candidates = [System.Collections.Generic.List[string]]::new()
     $launcher = _MsixNormalizePackagePath -Path $LauncherPath
-    if ($launcher) {
-        $launcherDir = [IO.Path]::GetDirectoryName($launcher)
-        if ($launcherDir) { $candidates.Add([IO.Path]::Combine($Workspace, $launcherDir, 'config.json')) }
-    }
-    $candidates.Add([IO.Path]::Combine($Workspace, 'config.json'))
-    foreach ($file in @(Get-ChildItem -LiteralPath $Workspace -Recurse -File -Filter 'config.json' -ErrorAction SilentlyContinue)) {
-        $candidates.Add($file.FullName)
-    }
+    $launcherDir = ''
+    if ($launcher) { $launcherDir = [IO.Path]::GetDirectoryName($launcher) }
 
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($path in $candidates) {
-        if (-not $seen.Add($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        try {
-            $cfg = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        } catch {
-            continue
+    foreach ($place in 'direct', 'anywhere') {
+        $paths = if ($place -eq 'direct') {
+            [IO.Path]::Combine($Workspace, 'config.json')
+            [IO.Path]::Combine($Workspace, $launcherDir, 'config.json')
+        } else {
+            Get-ChildItem -LiteralPath $Workspace -Recurse -File -Filter 'config.json' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
         }
-        if (-not $cfg -or -not $cfg.PSObject.Properties['applications']) { continue }
-        $entry = @($cfg.applications) | Where-Object { $_ -and [string]$_.id -eq $AppId } | Select-Object -First 1
-        if ($entry -and $entry.executable) { return ([string]$entry.executable).Replace('/', '\') }
+        foreach ($path in @($paths)) {
+            if (-not $seen.Add($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $config = _MsixReadPsfConfig -Path $path
+            if (-not $config) { continue }
+            $entry = @($config.applications) | Where-Object { $_ -and [string]$_.id -eq $AppId -and $_.executable } | Select-Object -First 1
+            if ($entry) { return [pscustomobject]@{ Path = $path; Config = $config; Entry = $entry } }
+        }
     }
     return $null
+}
+
+function _MsixGetPsfTargetExecutable {
+    <#
+    The program a PSF launcher starts for one Application, from the package's
+    PSF config.json (applications[].id -> .executable), as a package-relative
+    path with backslashes, or $null when no config maps the Application.
+    #>
+    [OutputType([string])]
+    param(
+        [string]$Workspace,
+        [string]$LauncherPath,
+        [string]$AppId
+    )
+    $found = _MsixFindPsfConfig -Workspace $Workspace -LauncherPath $LauncherPath -AppId $AppId
+    if (-not $found) { return $null }
+    return ([string]$found.Entry.executable).Replace('/', '\')
+}
+
+function _MsixGetApplicationProgram {
+    # The program an Application element starts, as a package-relative path with
+    # backslashes: its Executable, or the target behind a PSF launcher.
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)] [string]$Workspace,
+        [Parameter(Mandatory)] [System.Xml.XmlElement]$Application
+    )
+    $program = _MsixNormalizePackagePath -Path $Application.GetAttribute('Executable')
+    if ($program -and (_MsixTestPsfLauncherPath -Path $program)) {
+        $target = _MsixGetPsfTargetExecutable -Workspace $Workspace -LauncherPath $program -AppId $Application.GetAttribute('Id')
+        if ($target) { $program = $target }
+    }
+    return $program
+}
+
+function _MsixTestAnyCpuProgram {
+    # Whether a 32-bit exe is a .NET program that runs as 64-bit on 64-bit
+    # Windows: IL only, built as AnyCPU without 'Prefer 32-bit'.
+    [OutputType([bool])]
+    param([string]$Path)
+    $reader = $null
+    try {
+        $reader = [IO.BinaryReader]::new([IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite))
+        $stream = $reader.BaseStream
+        $stream.Position = 0x3C
+        $pe = [long]$reader.ReadUInt32()
+        $stream.Position = $pe + 6
+        $sections = [int]$reader.ReadUInt16()
+        $stream.Position = $pe + 20
+        $optional = $pe + 24
+        $table = $optional + [long]$reader.ReadUInt16()
+        $stream.Position = $optional
+        if ($reader.ReadUInt16() -ne 0x10B) { return $false }        # PE32 only
+        $stream.Position = $optional + 96 + 8 * 14                   # data directory 14: the CLR header
+        $clr = [long]$reader.ReadUInt32()
+        if ($clr -eq 0) { return $false }
+        for ($i = 0; $i -lt $sections; $i++) {
+            $stream.Position = $table + 40 * $i + 8
+            $virtualSize = [long]$reader.ReadUInt32()
+            $address     = [long]$reader.ReadUInt32()
+            $rawSize     = [long]$reader.ReadUInt32()
+            $raw         = [long]$reader.ReadUInt32()
+            if ($clr -lt $address -or $clr -ge $address + [math]::Max($virtualSize, $rawSize)) { continue }
+            $stream.Position = $raw + ($clr - $address) + 16
+            $flags = [long]$reader.ReadUInt32()
+            # 0x1 = IL only. 0x2 = 32-bit required, also set for 'Prefer 32-bit'.
+            return [bool](($flags -band 0x1) -and -not ($flags -band 0x2))
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($reader) { $reader.Dispose() }
+    }
+}
+
+function _MsixGetPsfBitness {
+    <#
+    '64' or '32': the PSF build a program needs. PSF loads into the program's
+    own process, so its files must match the program, whatever folder it is in.
+    An exe that cannot be read as one falls back to the package's
+    ProcessorArchitecture and, for a neutral package, to the folder name.
+    #>
+    [OutputType([string])]
+    param([string]$Path, [string]$RelativePath, [string]$PackageArchitecture)
+    switch (_GetPeArchitecture -Path $Path) {
+        'x64'   { return '64' }
+        'x86'   { if (_MsixTestAnyCpuProgram -Path $Path) { return '64' } else { return '32' } }
+        'arm64' {
+            Write-MsixLog -Level Warning -Message "'$RelativePath' is an ARM64 program. PSF has no ARM64 files, so its fixups cannot load in it."
+            return '64'
+        }
+    }
+    if ($PackageArchitecture -in 'x64', 'arm64') { return '64' }
+    if ($PackageArchitecture -in 'x86', 'arm')   { return '32' }
+    if ($RelativePath -match 'x64') { return '64' }
+    return '32'
+}
+
+function _MsixGetPsfLayout {
+    <#
+    How PSF fits in an unpacked package. Works it out before anything is
+    written, and throws when PSF cannot work in the package.
+
+      Apps        one object per Application to run through PSF: Node, Id,
+                  Executable (the real program, package-relative), Launcher
+                  (the PSF launcher it already has, or $null) and Bits
+      Folder      the package folder for config.json and new PSF files ('' = root)
+      Config      the PSF config.json the package already has, parsed, or $null
+      ConfigPath  the full path of that file, or $null
+
+    Where the files go matters: PSF reads the config.json at the package root,
+    else the one in the running program's folder, else the first one it finds
+    anywhere, without checking that the file is its own. So they go in the
+    programs' folder only when all programs share one and the app itself has
+    no config.json in the package; otherwise they go in the package root.
+    #>
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)] [string]$Workspace,
+        [Parameter(Mandatory)] [xml]$Manifest
+    )
+
+    $architecture = ''
+    $identity = $Manifest.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Identity']")
+    if ($identity) { $architecture = $identity.GetAttribute('ProcessorArchitecture') }
+
+    $existing = $null
+    $apps = [System.Collections.Generic.List[object]]::new()
+    foreach ($node in @(Get-MsixManifestApplication -Manifest $Manifest -All)) {
+        $exe = _MsixNormalizePackagePath -Path $node.GetAttribute('Executable')
+        if (-not $exe) { continue }     # runs in another package's program: nothing for PSF to start
+        $id = $node.GetAttribute('Id')
+        $launcher = $null
+        if (_MsixTestPsfLauncherPath -Path $exe) {
+            $found = _MsixFindPsfConfig -Workspace $Workspace -LauncherPath $exe -AppId $id
+            if (-not $found) {
+                throw "Application '$id' starts the PSF launcher '$exe', but no config.json in the package says which program that launcher runs. Add the missing config.json entry, or point the Application at its own program, and try again."
+            }
+            if ($existing -and $existing.Path -ne $found.Path) {
+                throw "The package has more than one PSF config.json ('$($existing.Path.Substring($Workspace.Length).TrimStart('\'))' and '$($found.Path.Substring($Workspace.Length).TrimStart('\'))'). Combine them into one at the package root, and try again."
+            }
+            $existing = $found
+            $launcher = $exe
+            $exe = ([string]$found.Entry.executable).Replace('/', '\')
+        }
+        $apps.Add([pscustomobject]@{
+            Node       = $node
+            Id         = $id
+            Executable = $exe
+            Launcher   = $launcher
+            Bits       = _MsixGetPsfBitness -Path (Join-Path -Path $Workspace -ChildPath $exe) -RelativePath $exe -PackageArchitecture $architecture
+        })
+    }
+    if ($apps.Count -eq 0) { throw 'No Application in the package has an Executable, so there is no program for PSF to start.' }
+
+    # A Chromium-based program next to others is left alone: PSF slows it down
+    # or breaks its start (see _MsixFindChromiumMarker). When it is all there
+    # is, the caller asked for exactly that.
+    if ($apps.Count -gt 1 -and @($apps | Where-Object { -not $_.Launcher }).Count -gt 0) {
+        $payload = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($file in @(Get-ChildItem -LiteralPath $Workspace -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            [void]$payload.Add($file.FullName.Substring($Workspace.Length).TrimStart('\'))
+        }
+        $chromium = @($apps | Where-Object { -not $_.Launcher -and (_MsixFindChromiumMarker -Payload $payload -Executable $_.Executable) })
+        if ($chromium.Count -gt 0 -and $chromium.Count -lt $apps.Count) {
+            foreach ($app in $chromium) {
+                Write-MsixLog -Level Warning -Message "Application '$($app.Id)' runs without PSF: '$($app.Executable)' is Chromium-based, and PSF slows down or breaks the start of such a program."
+                [void]$apps.Remove($app)
+            }
+        }
+    }
+
+    $folderOf = { param($path) $at = $path.LastIndexOf('\'); if ($at -lt 0) { '' } else { $path.Substring(0, $at) } }
+    if ($existing) {
+        $folder = & $folderOf $existing.Path.Substring($Workspace.Length).TrimStart('\')
+        $others = @($apps | Where-Object { -not $_.Launcher -and (& $folderOf $_.Executable) -ne $folder })
+        if ($others.Count -gt 0) { $folder = '' }
+    } else {
+        $folders = @($apps | ForEach-Object { & $folderOf $_.Executable } | Sort-Object -Unique)
+        $folder = if ($folders.Count -eq 1) { $folders[0] } else { '' }
+        $foreign = @(Get-ChildItem -LiteralPath $Workspace -Recurse -File -Filter 'config.json' -ErrorAction SilentlyContinue |
+            Where-Object { -not (_MsixReadPsfConfig -Path $_.FullName) })
+        if ($foreign.Count -gt 0) { $folder = '' }
+    }
+    # PSF reads a config.json at the root first, wherever its own files are.
+    $rootConfig = Join-Path -Path $Workspace -ChildPath 'config.json'
+    if (Test-Path -LiteralPath $rootConfig -PathType Leaf) {
+        if (-not (_MsixReadPsfConfig -Path $rootConfig)) {
+            throw "The app has its own config.json in the package's root folder. PSF would read that file instead of its own, and the app would not start. PSF cannot be added to this package as it is."
+        }
+        $folder = ''
+    }
+
+    return [pscustomobject]@{
+        Apps       = $apps.ToArray()
+        Folder     = $folder
+        Config     = if ($existing) { $existing.Config } else { $null }
+        ConfigPath = if ($existing) { $existing.Path }   else { $null }
+    }
+}
+
+function _MsixGetPsfProgramFolder {
+    # The package folder a program is in ('' = root). PSF can also start a
+    # program outside the package (C:\..., %windir%\..., a URL): -Default then.
+    [OutputType([string])]
+    param([string]$Executable, [string]$Default)
+    if ($Executable -match '[:%]' -or $Executable -match '^\\') { return $Default }
+    return $Executable -replace '\\?[^\\]*$', ''
+}
+
+function _MsixTestPackageFile {
+    # Whether a package-relative path is a file in the unpacked package, or one
+    # of the files that are about to be added to it.
+    [OutputType([bool])]
+    param(
+        [string]$Workspace,
+        [System.Collections.Generic.HashSet[string]]$PackageFile,
+        [string]$Path
+    )
+    return $PackageFile.Contains($Path) -or (Test-Path -LiteralPath (Join-Path -Path $Workspace -ChildPath $Path) -PathType Leaf)
+}
+
+function _MsixResolvePsfScriptPath {
+    <#
+    A start or end script's scriptPath in the form the launcher finds. The
+    launcher looks for it in the Application's working directory (the package
+    root without one) and nowhere else, and does not start the app when it is
+    not there. A script that was only named, or given relative to the program,
+    is therefore written as a path from the package root.
+
+    -Folder lists the package folders a bare file name may be in. -PackageFile
+    holds the package-relative paths of files that are about to be added, so
+    the answer is the same in a -WhatIf run.
+    #>
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)] [string]$Workspace,
+        [Parameter(Mandatory)] [string]$ScriptPath,
+        [string]$WorkingDirectory,
+        [AllowEmptyCollection()] [AllowEmptyString()] [string[]]$Folder,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.HashSet[string]]$PackageFile
+    )
+    # A variable PSF fills in itself, or a path outside the package.
+    if ($ScriptPath -match '%' -or $ScriptPath -match '^(?:[A-Za-z]:|\\\\)') { return $ScriptPath }
+
+    $inPackage = @{ Workspace = $Workspace; PackageFile = $PackageFile }
+    $wanted = _MsixNormalizePackagePath -Path $ScriptPath
+    $work   = _MsixNormalizePackagePath -Path $WorkingDirectory
+    if (-not $wanted) { return $ScriptPath }
+    if ($work -and $work -notmatch '%|:') {
+        if (_MsixTestPackageFile @inPackage -Path "$($work.TrimEnd('\'))\$wanted") { return $ScriptPath }
+    } elseif (-not $work -and (_MsixTestPackageFile @inPackage -Path $wanted)) {
+        return $ScriptPath
+    }
+    foreach ($path in @($wanted) + @(foreach ($item in @($Folder)) { "$item\$wanted".TrimStart('\') })) {
+        if (-not (_MsixTestPackageFile @inPackage -Path $path)) { continue }
+        if ($work) { return "%MsixPackageRoot%\$path" }
+        return $path
+    }
+    Write-MsixLog -Level Warning -Message "PSF script '$ScriptPath' is not in the package. The PSF launcher does not start the app without it: add the file with -AdditionalFiles, or correct the path."
+    return $ScriptPath
 }
 
 #endregion
@@ -986,12 +1521,13 @@ function _MsixFindChromiumMarker {
 
 function _MsixGetChromiumPsfTarget {
     <#
-    When PSF would wrap a Chromium-based executable, returns AppId, Executable
-    and Marker for the log; otherwise $null. PSF (Add-MsixPsfV2) wraps the
-    first Application, so that is the one checked. A package that already
-    carries PSF (a PsfLauncher entry point or the PSF runtime in its payload)
-    is left alone: $null. Reads only the zip directory and the manifest, and
-    returns $null for a package path that does not exist.
+    When every program PSF would wrap is Chromium-based, returns AppId,
+    Executable and Marker of the first one for the log; otherwise $null.
+    Add-MsixPsfV2 itself leaves a Chromium-based Application out when the
+    package has others, so a mixed package still gets its fixups. A package
+    that already carries PSF (a PsfLauncher entry point or the PSF runtime in
+    its payload) is left alone: $null. Reads only the zip directory and the
+    manifest, and returns $null for a package path that does not exist.
     #>
     [OutputType([pscustomobject])]
     param([string]$PackagePath)
@@ -1004,22 +1540,26 @@ function _MsixGetChromiumPsfTarget {
         Write-MsixLog -Level Debug -Message "Chromium check skipped for '$PackagePath': $($_.Exception.Message)"
         return $null
     }
-    $apps = @(Get-MsixManifestApplication -Manifest $manifest -All | Where-Object { $null -ne $_ })
+    $apps = @(Get-MsixManifestApplication -Manifest $manifest -All | Where-Object { $null -ne $_ -and $_.GetAttribute('Executable') })
     if ($apps.Count -eq 0) { return $null }
     foreach ($app in $apps) {
-        if ($app.GetAttribute('Executable') -match 'PsfLauncher\d*(?:_\d+)?\.exe$') { return $null }
+        if (_MsixTestPsfLauncherPath -Path $app.GetAttribute('Executable')) { return $null }
     }
     foreach ($path in $payload) {
         if ([IO.Path]::GetFileName($path) -match '^(?:PsfRuntime\d*\.dll|PsfLauncher\d*(?:_\d+)?\.exe)$') { return $null }
     }
-    $target = $apps[0]
-    $marker = _MsixFindChromiumMarker -Payload $payload -Executable $target.GetAttribute('Executable')
-    if (-not $marker) { return $null }
-    return [pscustomobject]@{
-        AppId      = $target.GetAttribute('Id')
-        Executable = $target.GetAttribute('Executable')
-        Marker     = $marker
+    $first = $null
+    foreach ($app in $apps) {
+        $marker = _MsixFindChromiumMarker -Payload $payload -Executable $app.GetAttribute('Executable')
+        if (-not $marker) { return $null }
+        if ($first) { continue }
+        $first = [pscustomobject]@{
+            AppId      = $app.GetAttribute('Id')
+            Executable = $app.GetAttribute('Executable')
+            Marker     = $marker
+        }
     }
+    return $first
 }
 
 function _MsixFormatChromiumPsfSkip {
@@ -1108,102 +1648,98 @@ function Remove-MsixPsf {
         -Mutator {
             param($workspace)
 
-            # ── Locate config.json (anywhere in the package) ─────────────
-            $cfgItem = Get-ChildItem -LiteralPath $workspace -Recurse -Filter 'config.json' -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-            $cfg = $null
-            if ($cfgItem) {
-                try { $cfg = Get-Content -LiteralPath $cfgItem.FullName -Raw | ConvertFrom-Json } catch {
-                    Write-MsixLog -Level Warning -Message "config.json found but not parseable ($($_.Exception.Message)); executables cannot be restored from it."
-                }
-            }
-
-            # ── Repoint each Application at its real executable ──────────
             $manifestPath = Join-Path -Path $workspace -ChildPath 'AppxManifest.xml'
             [xml]$manifest = Get-MsixManifest -Path $manifestPath
-            $restored = 0
-            $manifestDirty = $false
-            # Tracks whether the manifest points ANY app at a PsfLauncher. This is
-            # the authoritative "this package uses PSF" signal and gates the payload
-            # delete below - $restored alone is not enough, because a PSF package
-            # whose config.json does not map an app still needs its payload removed.
-            $sawPsfLauncherRef = $false
             # Null-strip: a package with no <Applications> makes the property $null,
             # and @($null) is an array holding one $null whose .GetAttribute() throws.
-            foreach ($app in @($manifest.Package.Applications.Application | Where-Object { $null -ne $_ })) {
+            $applications = @($manifest.Package.Applications.Application | Where-Object { $null -ne $_ })
+
+            # ── What each Application really runs ─────────────────────────
+            # Looked up for all of them before anything changes: with the PSF
+            # files gone, an Application that still names the launcher does not
+            # start. Either all of them can be restored, or PSF stays.
+            $wrapped = @(foreach ($app in $applications) {
                 $exe = $app.GetAttribute('Executable')
-                if ($exe -notmatch 'PsfLauncher\d*\.exe$') { continue }
-                $sawPsfLauncherRef = $true
+                if (-not (_MsixTestPsfLauncherPath -Path $exe)) { continue }
+                $appId = $app.GetAttribute('Id')
+                $found = _MsixFindPsfConfig -Workspace $workspace -LauncherPath $exe -AppId $appId
+                if (-not $found) {
+                    throw "Application '$appId' starts the PSF launcher '$exe', but no config.json in the package says which program that launcher runs. PSF was not removed."
+                }
+                $target = _MsixNormalizePackagePath -Path ([string]$found.Entry.executable)
+                if (-not $target -or -not (Test-Path -LiteralPath (Join-Path -Path $workspace -ChildPath $target) -PathType Leaf)) {
+                    throw "Application '$appId' runs '$($found.Entry.executable)' through PSF, and that is not a file in the package. PSF was not removed."
+                }
+                [pscustomobject]@{ Node = $app; Id = $appId; Launcher = $exe; Target = $target; Entry = $found.Entry }
+            })
 
-                $appId  = $app.GetAttribute('Id')
-                $target = $null
-                if ($cfg -and $cfg.applications) {
-                    $cfgApp = @($cfg.applications) | Where-Object { $_.id -eq $appId } | Select-Object -First 1
-                    if ($cfgApp -and $cfgApp.executable) { $target = ([string]$cfgApp.executable).Replace('/', '\') }
-                }
-                if (-not $target) {
-                    Write-MsixLog -Level Warning -Message "Application '$appId' launches PsfLauncher but config.json does not map it to a real executable; leaving its Executable unchanged."
-                    continue
-                }
-                $app.SetAttribute('Executable', $target)
-                $restored++
-                $manifestDirty = $true
-                Write-MsixLog -Level Info -Message "Application '$appId': Executable restored to '$target' (was '$exe')."
-
-                # An extension of this app that names the same launcher (an
-                # alias or protocol some tools point at PsfLauncher) follows the
-                # app back to its real executable instead of dangling once the
-                # launcher is deleted below.
-                $launcherKey = _MsixNormalizePackagePath -Path $exe
-                foreach ($node in @($app.SelectNodes(".//*[local-name()='Extension' and @Executable]"))) {
-                    if ((_MsixNormalizePackagePath -Path $node.GetAttribute('Executable')) -ne $launcherKey) { continue }
-                    $node.SetAttribute('Executable', $target)
-                    Write-MsixLog -Level Info -Message "Application '$appId': $($node.Name) Category='$($node.GetAttribute('Category'))' re-pointed from the PSF launcher to '$target'."
-                }
-
-                # Surface what the PSF config did for this app — all of it is lost.
-                if ($cfgApp.PSObject.Properties['arguments'] -and $cfgApp.arguments) {
-                    Write-MsixLog -Level Warning -Message "Application '$appId' had PSF launch arguments ('$($cfgApp.arguments)') — lost with PSF. Bake them into a wrapper or shortcut if still needed."
-                }
-                if ($cfgApp.PSObject.Properties['workingDirectory'] -and $cfgApp.workingDirectory) {
-                    Write-MsixLog -Level Warning -Message "Application '$appId' had a PSF working-directory override ('$($cfgApp.workingDirectory)') — lost with PSF."
-                }
-                if ($cfgApp.PSObject.Properties['startScript'] -and $cfgApp.startScript) {
-                    Write-MsixLog -Level Warning -Message "Application '$appId' had a PSF startScript — lost with PSF."
-                }
-                if ($cfgApp.PSObject.Properties['endScript'] -and $cfgApp.endScript) {
-                    Write-MsixLog -Level Warning -Message "Application '$appId' had a PSF endScript — lost with PSF."
-                }
-            }
-            if ($cfg -and $cfg.processes) {
-                $fixupNames = @($cfg.processes | ForEach-Object { @($_.fixups) } | ForEach-Object { $_.dll } | Where-Object { $_ } | Select-Object -Unique)
-                if ($fixupNames) {
-                    Write-MsixLog -Level Warning -Message ("PSF fixups removed with the framework: {0}. Behaviour they provided (file redirection, env vars, tracing, ...) is gone — validate the app still works." -f ($fixupNames -join ', '))
-                }
-            }
-            if ($manifestDirty) { Save-MsixManifest -Manifest $manifest -Path $manifestPath }
-
-            # ── Delete the PSF payload ────────────────────────────────────
-            # GUARD (issue #145). This block used to run UNCONDITIONALLY with
-            # patterns as generic as 'config.json' and '*Fixup*.dll' recursed over
-            # the entire package. A PSF-free app shipping its own config.json (very
-            # common - Electron, .NET) had it deleted; because deletions alone made
-            # the mutator report "changed", the package was then repacked, signed
-            # and moved over the operator's original, with exit code 0. The docs
-            # promise the opposite ("a package without PSF is reported as a no-op").
-            $psfBinaryRx = '^(PsfLauncher\d*\.(exe|dll)|PsfRuntime\d*\.dll|PsfRunDll\d*\.(exe|dll)|StartingScriptWrapper\.ps1)$'
+            # GUARD (issue #145). The payload delete below used to run
+            # UNCONDITIONALLY with patterns as generic as 'config.json' and
+            # '*Fixup*.dll' recursed over the entire package. A PSF-free app
+            # shipping its own config.json (very common - Electron, .NET) had it
+            # deleted; because deletions alone made the mutator report "changed",
+            # the package was then repacked, signed and moved over the operator's
+            # original, with exit code 0. The docs promise the opposite ("a
+            # package without PSF is reported as a no-op").
+            $psfBinaryRx = '^(PsfLauncher\d*(?:_\d+)?\.(exe|dll)|PsfRuntime\d*\.dll|PsfRunDll\d*\.(exe|dll)|StartingScriptWrapper\.ps1)$'
             $psfBinaries = @(Get-ChildItem -LiteralPath $workspace -Recurse -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -match $psfBinaryRx })
 
             # No PsfLauncher entry point AND no PSF runtime binaries => not a PSF
             # package. Touch nothing; _MsixMutatePackage reports the no-op and
             # leaves the operator's file byte-identical.
-            if (-not $sawPsfLauncherRef -and $psfBinaries.Count -eq 0) { return $null }
+            if ($wrapped.Count -eq 0 -and $psfBinaries.Count -eq 0) { return $null }
 
+            # PSF's own config.json: one that names an Application of this
+            # package. Any other config.json is the app's, and stays.
+            $appIds = @($applications | ForEach-Object { $_.GetAttribute('Id') })
+            $psfConfigs = @(foreach ($file in @(Get-ChildItem -LiteralPath $workspace -Recurse -File -Filter 'config.json' -ErrorAction SilentlyContinue)) {
+                $config = _MsixReadPsfConfig -Path $file.FullName
+                if ($config -and @($config.applications | Where-Object { $_.id -in $appIds }).Count -gt 0) {
+                    [pscustomobject]@{ Path = $file.FullName; Config = $config }
+                }
+            })
+            $configFixups = @($psfConfigs | ForEach-Object { $_.Config.processes } | ForEach-Object { $_.fixups } |
+                ForEach-Object { $_.dll } | Where-Object { $_ } | Select-Object -Unique)
+
+            # ── Repoint each Application at its real executable ──────────
+            foreach ($item in $wrapped) {
+                $item.Node.SetAttribute('Executable', $item.Target)
+                Write-MsixLog -Level Info -Message "Application '$($item.Id)': Executable restored to '$($item.Target)' (was '$($item.Launcher)')."
+
+                # An extension of this app that names the same launcher (an
+                # alias or protocol some tools point at PsfLauncher) follows the
+                # app back to its real executable instead of dangling once the
+                # launcher is deleted below.
+                $launcherKey = _MsixNormalizePackagePath -Path $item.Launcher
+                foreach ($node in @($item.Node.SelectNodes(".//*[local-name()='Extension' and @Executable]"))) {
+                    if ((_MsixNormalizePackagePath -Path $node.GetAttribute('Executable')) -ne $launcherKey) { continue }
+                    $node.SetAttribute('Executable', $item.Target)
+                    Write-MsixLog -Level Info -Message "Application '$($item.Id)': $($node.Name) Category='$($node.GetAttribute('Category'))' re-pointed from the PSF launcher to '$($item.Target)'."
+                }
+
+                # Surface what the PSF config did for this app — all of it is lost.
+                if ($item.Entry.PSObject.Properties['arguments'] -and $item.Entry.arguments) {
+                    Write-MsixLog -Level Warning -Message "Application '$($item.Id)' had PSF launch arguments ('$($item.Entry.arguments)') — lost with PSF. Bake them into a wrapper or shortcut if still needed."
+                }
+                if ($item.Entry.PSObject.Properties['workingDirectory'] -and $item.Entry.workingDirectory) {
+                    Write-MsixLog -Level Warning -Message "Application '$($item.Id)' had a PSF working-directory override ('$($item.Entry.workingDirectory)') — lost with PSF."
+                }
+                if ($item.Entry.PSObject.Properties['startScript'] -and $item.Entry.startScript) {
+                    Write-MsixLog -Level Warning -Message "Application '$($item.Id)' had a PSF startScript — lost with PSF."
+                }
+                if ($item.Entry.PSObject.Properties['endScript'] -and $item.Entry.endScript) {
+                    Write-MsixLog -Level Warning -Message "Application '$($item.Id)' had a PSF endScript — lost with PSF."
+                }
+            }
+            if ($configFixups) {
+                Write-MsixLog -Level Warning -Message ("PSF fixups removed with the framework: {0}. Behaviour they provided (file redirection, env vars, tracing, ...) is gone — validate the app still works." -f ($configFixups -join ', '))
+            }
+            if ($wrapped.Count -gt 0) { Save-MsixManifest -Manifest $manifest -Path $manifestPath }
+
+            # ── Delete the PSF payload ────────────────────────────────────
             # Collected here, deleted below in ONE pass through the shared
-            # removal helper: a launcher an Application still names (its
-            # config.json had no mapping) is kept and logged instead of left
-            # dangling, and any other declaration naming a deleted PSF file is
+            # removal helper: a declaration naming a deleted PSF file is
             # removed with it, so the repack cannot fail on the manifest.
             $toRemove = [System.Collections.Generic.List[object]]::new()
             foreach ($file in $psfBinaries) {
@@ -1214,21 +1750,10 @@ function Remove-MsixPsf {
             # declares. Matching '*Fixup*.dll' would also delete an application's
             # own 'ContosoFixup.dll'.
             $fixupNames = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
-            foreach ($known in $script:PsfFixupRegistry.Keys) {
+            foreach ($known in @($script:PsfFixupRegistry.Keys) + @($configFixups | ForEach-Object { _MsixGetPsfFixupBaseName -Dll $_ })) {
                 [void]$fixupNames.Add("${known}.dll")
                 [void]$fixupNames.Add("${known}32.dll")
                 [void]$fixupNames.Add("${known}64.dll")
-            }
-            if ($cfg -and $cfg.processes) {
-                foreach ($dll in @($cfg.processes | ForEach-Object { @($_.fixups) } | ForEach-Object { $_.dll } | Where-Object { $_ })) {
-                    $leaf = [IO.Path]::GetFileName([string]$dll)
-                    if ($leaf) {
-                        [void]$fixupNames.Add($leaf)
-                        $stem = [IO.Path]::GetFileNameWithoutExtension($leaf)
-                        [void]$fixupNames.Add("${stem}32.dll")
-                        [void]$fixupNames.Add("${stem}64.dll")
-                    }
-                }
             }
             foreach ($file in @(Get-ChildItem -LiteralPath $workspace -Recurse -File -Filter '*.dll' -ErrorAction SilentlyContinue)) {
                 if (-not $fixupNames.Contains($file.Name)) { continue }
@@ -1236,13 +1761,8 @@ function Remove-MsixPsf {
                 if (@($toRemove | Where-Object { $_.Rel -eq $rel }).Count) { continue }
                 $toRemove.Add([pscustomobject]@{ Rel = $rel; Label = 'Removed PSF fixup' })
             }
-
-            # config.json: only the PSF config itself, never an app's own file of
-            # that name. $cfgItem is the one we parsed as a PSF config above.
-            if ($cfgItem -and $cfg -and ($cfg.PSObject.Properties['applications'] -or $cfg.PSObject.Properties['processes'])) {
-                if (Test-Path -LiteralPath $cfgItem.FullName) {
-                    $toRemove.Add([pscustomobject]@{ Rel = $cfgItem.FullName.Substring($workspace.Length + 1); Label = 'Removed PSF file' })
-                }
+            foreach ($item in $psfConfigs) {
+                $toRemove.Add([pscustomobject]@{ Rel = $item.Path.Substring($workspace.Length + 1); Label = 'Removed PSF file' })
             }
 
             $strip = _MsixRemoveWorkspaceFile -Workspace $workspace -RelativePath @($toRemove | ForEach-Object { $_.Rel })
@@ -1255,8 +1775,8 @@ function Remove-MsixPsf {
                 Write-MsixLog -Level Info -Message "$($item.Label): $($item.Rel)"
             }
 
-            if ($restored -eq 0 -and $removedFiles -eq 0) { return $null }
-            @{ ExecutablesRestored = $restored; FilesRemoved = $removedFiles }
+            if ($wrapped.Count -eq 0 -and $removedFiles -eq 0) { return $null }
+            @{ ExecutablesRestored = $wrapped.Count; FilesRemoved = $removedFiles }
         }
 }
 

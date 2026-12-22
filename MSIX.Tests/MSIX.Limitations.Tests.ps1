@@ -16,7 +16,7 @@ Describe 'Limitations knowledge base' -Tag 'Limitations' {
     }
 
     It 'Filters by id' {
-        $r = Get-MsixLimitation -Id 'no-drivers'
+        $r = @(Get-MsixLimitation -Id 'no-drivers')
         $r.Count | Should -Be 1
         $r[0].Severity | Should -Be 'blocker'
     }

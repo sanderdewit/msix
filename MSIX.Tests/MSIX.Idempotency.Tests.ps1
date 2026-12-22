@@ -21,7 +21,7 @@ Describe 'Idempotent namespace additions' -Tag 'Idempotency' {
         [xml]$m = $script:Sample
         Add-MsixManifestNamespace -Manifest $m -Prefix 'rescap'
         Add-MsixManifestNamespace -Manifest $m -Prefix 'rescap'
-        ($m.Package.Attributes | Where-Object { $_.LocalName -eq 'rescap' -and $_.Prefix -eq 'xmlns' }).Count |
+        @($m.Package.Attributes | Where-Object { $_.LocalName -eq 'rescap' -and $_.Prefix -eq 'xmlns' }).Count |
             Should -Be 1
     }
 

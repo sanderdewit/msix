@@ -27,6 +27,23 @@ Describe 'Module contract' -Tag 'ModuleContract' {
         (Get-Command Add-MsixFirewallRule -Module MSIX).Version.ToString() | Should -Be $expectedVersion
     }
 
+    It 'Defines every function once' {
+        # Every file is loaded into one scope, so of two functions with the same
+        # name only the last one loaded is used. An edit to the other does nothing.
+        $root = Split-Path -Path $PSScriptRoot -Parent
+        $functions = foreach ($file in Get-ChildItem -LiteralPath $root -Filter 'MSIX.*.ps1') {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
+            foreach ($statement in $ast.EndBlock.Statements) {
+                if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                    [pscustomobject]@{ Name = $statement.Name; At = "$($file.Name):$($statement.Extent.StartLineNumber)" }
+                }
+            }
+        }
+        @($functions).Count | Should -BeGreaterThan 300 -Because 'otherwise this test reads the wrong folder'
+        $functions | Group-Object -Property Name | Where-Object Count -gt 1 |
+            ForEach-Object { "$($_.Name): $($_.Group.At -join ', ')" } | Should -BeNullOrEmpty
+    }
+
     It 'Exports compatibility aliases from the packaged module' {
         $aliases = Get-Command -Module MSIX -CommandType Alias
 

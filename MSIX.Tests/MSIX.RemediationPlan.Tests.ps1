@@ -1,5 +1,6 @@
 ﻿BeforeAll {
     Import-Module -Name (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\MSIX.psd1')) -Force
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'Build-MsixTestFixture.ps1')
 
     # Build a minimal .msix fixture so New-MsixRemediationPlan can fingerprint it.
     $script:FixtureDir = Join-Path -Path $env:TEMP -ChildPath "msix-remedplan-test-$([guid]::NewGuid().ToString('N').Substring(0,8))"
@@ -160,6 +161,130 @@ remediation:
             } finally {
                 Remove-Item -LiteralPath $rogue -ErrorAction SilentlyContinue
             }
+        }
+    }
+
+    Context 'The file says exactly what the plan says' {
+
+        BeforeAll {
+            $script:File = Join-Path $TestDrive 'plan.yaml'
+            # A plan with these arguments, written to a file and read back.
+            function Get-ReadBack {
+                param([hashtable]$Arguments, [object[]]$Findings = @())
+                $plan = New-MsixRemediationPlan -PackagePath $script:FixtureDir -Findings $Findings -AppliedFixes @{ Cmdlet = 'Add-MsixPsfV2'; Args = $Arguments }
+                Export-MsixRemediationPlan -Plan $plan -Path $script:File 6>$null
+                Import-MsixRemediationPlan -Path $script:File
+            }
+            function Get-Text { param($Value) & (Get-Module MSIX) { param($v) _MsixGetNodeText -Value (_MsixConvertToNode -Value $v) } $Value }
+        }
+
+        It 'keeps <What>' -ForEach @(
+            @{ What = 'nested lists and tables'; Value = @{ Fixups = @(
+                @{ dll = 'FileRedirectionFixup.dll'; config = @{ redirectedPaths = @{ packageRelative = @(
+                    @{ base = 'logs'; patterns = @('.*\.log', '^[a-z]+: \d') }, @{ base = ''; patterns = @('.*') }) } } }
+                @{ dll = 'TraceFixup.dll'; config = @{ traceMethod = 'eventlog' } }) } }
+            @{ What = 'text that looks like something else'; Value = @{ a = '1.0'; b = '007'; c = 'no'; d = 'null'; e = '~'; f = ''; g = ' x '; h = '- x'; i = '# x'
+                                                                       j = "it's"; k = '"q"'; l = 'a: b'; m = '{x}'; n = '[y]'; o = '2026-12-22'; p = 'C:\new\table'; q = '|'; r = '1.2.3.4' } }
+            @{ What = 'text with line breaks'; Value = @{ a = "one`r`ntwo`n`tthree \n `"four`"" } }
+            @{ What = 'numbers and switches'; Value = @{ a = 5; b = -3; c = 1.5; d = $true; e = $false; f = 20261222163000 } }
+            @{ What = 'empty values'; Value = @{ a = $null; b = @(); c = @{}; d = @(@{}, @(), $null, 'x') } }
+            @{ What = 'lists of lists, and names with special characters'; Value = @{ a = @(@('x', 'y'), @(@{ 'b: c' = 1; '#d' = @(2) })); '1' = 'x'; 'Program Files (x86)' = 'y' } }
+        ) {
+            $plan = Get-ReadBack -Arguments $Value
+            Get-Text $plan.appliedFixes[0].args | Should -BeExactly (Get-Text $Value)
+        }
+
+        It 'keeps the time, and findings with a line break' {
+            $plan = Get-ReadBack -Arguments @{} -Findings ([pscustomobject]@{ Category = 'Trace'; Confidence = 0.75; Symptom = "ACCESS_DENIED`nappliedFixes: []" })
+            $plan.generatedAt               | Should -Match '^\d{4}-\d\d-\d\dT'
+            $plan.findings[0]['confidence'] | Should -Be 0.75
+            $plan.findings[0]['symptom']    | Should -BeExactly "ACCESS_DENIED`nappliedFixes: []"
+            @($plan.appliedFixes).Count     | Should -Be 1
+        }
+
+        It 'reads what a reviewer types' {
+            $null = Get-ReadBack -Arguments @{ PsfSourcePath = 'psf' }
+            $text = [IO.File]::ReadAllText($script:File)
+            $text = $text.Replace('requiredBy: null', 'requiredBy: "CAB \"west\""').Replace('notes: null', "notes: |`n      Approved: yes`n`n      # 42`n")
+            $text = $text.Replace("      args:`n", "      # the arguments`n`n      args:`n        Fixups:`n        - dll: x.dll`n          config: {}`n        - dll: y.dll`n")
+            [IO.File]::WriteAllText($script:File, $text)
+            $plan = Import-MsixRemediationPlan -Path $script:File
+            $plan.approval.requiredBy | Should -BeExactly 'CAB "west"'
+            $plan.approval.notes      | Should -BeExactly "Approved: yes`n`n# 42"
+            $arguments = $plan.appliedFixes[0].args
+            @($arguments.Fixups | ForEach-Object { $_['dll'] }) | Should -Be @('x.dll', 'y.dll')
+            $arguments.PsfSourcePath  | Should -Be 'psf'
+        }
+
+        It 'refuses <What>' -ForEach @(
+            @{ What = 'arguments without their indentation (versions before 0.75.7)'; Old = "      args:`n        PsfSourcePath: psf"; New = "      args:`n      PsfSourcePath: psf"; Message = '*export such a plan again*' }
+            @{ What = 'a line that is indented too far';  Old = '        PsfSourcePath: psf'; New = "        PsfSourcePath: psf`n          Other: x"; Message = '*not where it can belong*' }
+            @{ What = 'a line that is no key: value';     Old = '        PsfSourcePath: psf'; New = "        PsfSourcePath: psf`n        more text"; Message = "*not a 'key: value' pair*" }
+            @{ What = 'an argument given twice';          Old = '        PsfSourcePath: psf'; New = "        PsfSourcePath: psf`n        PsfSourcePath: other"; Message = '*repeats the key*' }
+            @{ What = 'arguments that are no table';      Old = "      args:`n        PsfSourcePath: psf"; New = '      args: all'; Message = "*may only have 'cmdlet' and 'args'*" }
+        ) {
+            $null = Get-ReadBack -Arguments @{ PsfSourcePath = 'psf' }
+            $text = [IO.File]::ReadAllText($script:File)
+            $text.Contains($Old) | Should -BeTrue
+            [IO.File]::WriteAllText($script:File, $text.Replace($Old, $New))
+            { Import-MsixRemediationPlan -Path $script:File } | Should -Throw $Message
+        }
+    }
+
+    Context 'Invoke-MsixRemediationPlan' {
+
+        BeforeAll {
+            $script:HaveMakeAppx = Test-MsixFixtureToolingAvailable
+            if ($script:HaveMakeAppx) {
+                $script:Package = (New-MsixTestFixture -OutputPath (Join-Path $TestDrive 'app.msix') -Executable 'App\app.exe' -Files @{ Path = 'App\unins000.exe'; Bytes = [byte[]](0x4D, 0x5A) }).PackagePath
+            }
+        }
+        BeforeEach { if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx not available.' } }
+
+        It 'runs an exported and imported plan on a package' {
+            $file = Join-Path $TestDrive 'run.yaml'
+            $out  = Join-Path $TestDrive 'out.msix'
+            $hash = (Get-FileHash -LiteralPath $script:Package).Hash
+            Export-MsixRemediationPlan -Path $file -Plan (New-MsixRemediationPlan -PackagePath $script:Package -AppliedFixes @(
+                @{ Cmdlet = 'Add-MsixCapability'; Args = @{ Names = @('internetClient', 'allowElevation') } }
+                @{ Cmdlet = 'Remove-MsixUninstallerArtifact'; Args = @{} }
+                @{ Cmdlet = 'Add-MsixFirewallRule'; Args = @{ AppId = 'App'; Executable = 'App\app.exe'; Direction = 'in'; Protocol = 'TCP'; LocalPort = '80' } })) 6>$null
+
+            Invoke-MsixRemediationPlan -Plan (Import-MsixRemediationPlan -Path $file) -PackagePath $script:Package -OutputPath $out -SkipSigning -Confirm:$false 6>$null
+
+            [xml]$m = Get-MsixManifest -Path $out
+            @($m.SelectNodes("//*[local-name()='Capability']/@Name") | ForEach-Object Value) | Should -Contain 'allowElevation'
+            @($m.SelectNodes("//*[local-name()='Capability']/@Name") | ForEach-Object Value) | Should -Contain 'internetClient'
+            $m.SelectSingleNode("//*[local-name()='Rule']").GetAttribute('LocalPortMax') | Should -Be '80'
+            & (Get-Module MSIX) { param($p) _MsixGetPackagePayloadPath -PackagePath $p } $out | Should -Not -Contain 'App\unins000.exe'
+            (Get-FileHash -LiteralPath $script:Package).Hash | Should -Be $hash -Because '-OutputPath was given'
+        }
+
+        It 'signs once at the end, also without -Pfx' {
+            Mock -ModuleName MSIX Invoke-MsixSigning { }
+            $out  = Join-Path $TestDrive 'signed.msix'
+            $plan = New-MsixRemediationPlan -PackagePath $script:Package -AppliedFixes @(
+                @{ Cmdlet = 'Add-MsixCapability'; Args = @{ Names = 'internetClient' } }, @{ Cmdlet = 'Remove-MsixUninstallerArtifact' })
+            Invoke-MsixRemediationPlan -Plan $plan -PackagePath $script:Package -OutputPath $out -Confirm:$false 6>$null
+            Should -Invoke -ModuleName MSIX Invoke-MsixSigning -Times 1 -Exactly -ParameterFilter { $PackagePath -eq $out -and -not $PSBoundParameters.ContainsKey('Pfx') }
+        }
+
+        It 'refuses a step that starts a program' {
+            $marker = Join-Path $TestDrive 'marker.txt'
+            $plan = New-MsixRemediationPlan -PackagePath $script:Package -AppliedFixes @{ Cmdlet = 'Invoke-MsixProcess'; Args = @{ FilePath = 'cmd.exe'; ArgumentList = @('/c', "echo x>`"$marker`"") } }
+            { Invoke-MsixRemediationPlan -Plan $plan -PackagePath $script:Package -SkipSigning } | Should -Throw '*does not change a package*'
+
+            Export-MsixRemediationPlan -Plan $plan -Path (Join-Path $TestDrive 'bad.yaml') 6>$null
+            { Import-MsixRemediationPlan -Path (Join-Path $TestDrive 'bad.yaml') } | Should -Throw '*does not change a package*'
+            $marker | Should -Not -Exist
+        }
+
+        It 'refuses a step that sets another output file, before any step runs' {
+            $hash = (Get-FileHash -LiteralPath $script:Package).Hash
+            $plan = New-MsixRemediationPlan -PackagePath $script:Package -AppliedFixes @(
+                @{ Cmdlet = 'Remove-MsixUninstallerArtifact' }, @{ Cmdlet = 'Add-MsixCapability'; Args = @{ Names = 'internetClient'; OutputPath = 'C:\other.msix' } })
+            { Invoke-MsixRemediationPlan -Plan $plan -PackagePath $script:Package -SkipSigning } | Should -Throw 'appliedFixes?1?*sets -OutputPath*'
+            (Get-FileHash -LiteralPath $script:Package).Hash | Should -Be $hash
         }
     }
 

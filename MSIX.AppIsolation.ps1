@@ -339,7 +339,7 @@ function _MsixApplyAppIsolation {
             # PSF launcher cannot be isolated (cross-process DLL injection is
             # blocked in an AppContainer).
             $exe = $app.GetAttribute('Executable')
-            if ($exe -match 'PsfLauncher\d*\.exe$') {
+            if (_MsixTestPsfLauncherPath -Path $exe) {
                 Write-MsixLog -Level Warning -Message "Application '$($app.GetAttribute('Id'))' launches via the Package Support Framework (Executable '$exe'). PSF and AppContainer isolation are mutually exclusive: PSF injects fixup DLLs into the target process, which AppContainer blocks. This package will NOT run isolated. Run Remove-MsixPsf first to strip the framework and restore the real executable."
             }
 
@@ -378,11 +378,7 @@ function _MsixApplyAppIsolation {
         }
 
         # ── Capabilities block ────────────────────────────────────────────────
-        $capsNode = $manifest.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $manifest.CreateElement('Capabilities', $manifest.Package.NamespaceURI)
-            $null     = $manifest.Package.AppendChild($capsNode)
-        }
+        $capsNode = _MsixGetOrCreateCapabilities -Manifest $manifest
 
         # runFullTrust is incompatible with AppContainer and is NOT required by
         # the partial-trust entry point. Always remove it — this is the change
@@ -398,50 +394,19 @@ function _MsixApplyAppIsolation {
         $wantedCaps = [System.Collections.Generic.List[string]]::new()
         foreach ($c in $Capabilities) { if ($c) { $null = $wantedCaps.Add($c) } }
 
-        $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
         foreach ($cap in $wantedCaps) {
             if ($Mode -eq 'AppContainer' -and $cap -like 'isolatedWin32-*') { continue }  # warned earlier
 
-            $isDeviceCap = $script:KnownIsolationDeviceCapabilities.Contains($cap)
-
-            # Pick element + namespace.
-            if ($isDeviceCap) {
-                $localName = 'DeviceCapability'
-            } else {
-                $localName = 'Capability'
+            # Device capabilities have their own element, isolatedWin32-* live
+            # in rescap, and a standard package capability in the namespace the
+            # table gives.
+            $ns = if ($script:KnownIsolationDeviceCapabilities.Contains($cap)) { 'device' }
+                  elseif ($Mode -eq 'AppSilo') { 'rescap' }
+                  else { $script:KnownCapabilities[$cap] }
+            $added = _MsixAddManifestCapability -Manifest $manifest -Name $cap -Namespace $(if ($ns) { $ns } else { 'standard' })
+            if ($added -and -not $ns) {
+                Write-MsixLog -Level Warning -Message "Capability '$cap' is not in the known-capabilities table; emitting a plain <Capability>. Verify it is valid for an AppContainer app."
             }
-
-            # Idempotency: skip if already present (match LocalName + Name).
-            $exists = $false
-            foreach ($child in $capsNode.ChildNodes) {
-                if ($child.LocalName -eq $localName -and $child.GetAttribute('Name') -eq $cap) { $exists = $true; break }
-            }
-            if ($exists) { Write-MsixLog -Level Info -Message "Capability already present: $cap"; continue }
-
-            if ($isDeviceCap) {
-                $node = $manifest.CreateElement('DeviceCapability', $manifest.Package.NamespaceURI)
-            }
-            elseif ($Mode -eq 'AppSilo') {
-                # isolatedWin32-* live in rescap.
-                $node = $manifest.CreateElement('rescap:Capability', $rescapUri)
-            }
-            else {
-                # AppContainer: resolve a standard package capability to its namespace.
-                $ns = $script:KnownCapabilities[$cap]
-                if ($ns -and $ns -ne 'standard') {
-                    Add-MsixManifestNamespace -Manifest $manifest -Prefix $ns
-                    $nsUri = Get-MsixManifestNamespaceUri -Prefix $ns
-                    $node  = $manifest.CreateElement("${ns}:Capability", $nsUri)
-                } else {
-                    if (-not $ns) {
-                        Write-MsixLog -Level Warning -Message "Capability '$cap' is not in the known-capabilities table; emitting a plain <Capability>. Verify it is valid for an AppContainer app."
-                    }
-                    $node = $manifest.CreateElement('Capability', $manifest.Package.NamespaceURI)
-                }
-            }
-            $node.SetAttribute('Name', $cap)
-            $null = $capsNode.AppendChild($node)
-            Write-MsixLog -Level Info -Message "Capability added: $cap"
         }
 }
 
@@ -533,13 +498,8 @@ function Remove-MsixAppIsolation {
                 $app.SetAttribute('EntryPoint', 'Windows.FullTrustApplication')
             }
 
-            $capsNode = $manifest.Package.Capabilities
-            if (-not $capsNode) {
-                $capsNode = $manifest.CreateElement('Capabilities', $manifest.Package.NamespaceURI)
-                $null     = $manifest.Package.AppendChild($capsNode)
-            }
-
             # Strip isolatedWin32-* capabilities.
+            $capsNode = _MsixGetOrCreateCapabilities -Manifest $manifest
             foreach ($n in @($capsNode.ChildNodes)) {
                 if ($n.LocalName -eq 'Capability' -and $n.Name -like 'isolatedWin32-*') {
                     $null = $capsNode.RemoveChild($n)
@@ -547,19 +507,8 @@ function Remove-MsixAppIsolation {
                 }
             }
 
-            # Re-add runFullTrust (required by the restored full-trust entry point).
-            $hasRft = $false
-            foreach ($n in $capsNode.ChildNodes) {
-                if ($n.LocalName -eq 'Capability' -and $n.GetAttribute('Name') -eq 'runFullTrust') { $hasRft = $true; break }
-            }
-            if (-not $hasRft) {
-                Add-MsixManifestNamespace -Manifest $manifest -Prefix 'rescap'
-                $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-                $rft = $manifest.CreateElement('rescap:Capability', $rescapUri)
-                $rft.SetAttribute('Name', 'runFullTrust')
-                $null = $capsNode.AppendChild($rft)
-                Write-MsixLog -Level Info -Message 'Re-added runFullTrust (required by Windows.FullTrustApplication).'
-            }
+            # Required by the restored full-trust entry point.
+            $null = _MsixAddManifestCapability -Manifest $manifest -Name 'runFullTrust'
         }
     }
 }
@@ -659,7 +608,7 @@ function Test-MsixIsolation {
             if (-not $runtimeBehavior) { $runtimeBehavior = $rb10 }
 
             $blockers = [System.Collections.Generic.List[string]]::new()
-            if ($exe -match 'PsfLauncher\d*\.exe$') { $null = $blockers.Add('PSF launcher entry point (fixup injection is blocked in an AppContainer)') }
+            if (_MsixTestPsfLauncherPath -Path $exe) { $null = $blockers.Add('PSF launcher entry point (fixup injection is blocked in an AppContainer)') }
             if ($hasComServer) { $null = $blockers.Add('windows.comServer extension (invalid with a partial-trust entry point)') }
 
             $reasons = [System.Collections.Generic.List[string]]::new()
@@ -886,7 +835,7 @@ function Get-MsixIsolationAdvice {
         vocabulary for the suggestions. Default: AppSilo.
 
     .EXAMPLE
-        $pml  = Invoke-MsixProcMonCapture -ScriptBlock { Start-Process notepad++ -Wait }
+        $pml  = Invoke-MsixProcMonCapture -PackageFamilyName 'MyApp_abc123def' -AppId 'App' -DurationSeconds 60
         Get-MsixProcMonFailure -PmlPath $pml | Get-MsixIsolationAdvice -Mode AppSilo
 
     .EXAMPLE

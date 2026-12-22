@@ -154,6 +154,8 @@ Describe 'Manifest mutators from the coverage allowlist (real package)' -Tag 'In
                 (Get-AuthenticodeSignature -LiteralPath $fx.PackagePath).SignerCertificate |
                     Should -Not -BeNullOrEmpty
             } finally {
+                # Every run left its certificate, with the private key, in the store.
+                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue
                 $certDir = Split-Path -Path $cert.PfxPath -Parent
                 if (Test-Path -LiteralPath $certDir) { Remove-Item -LiteralPath $certDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
@@ -230,8 +232,11 @@ Describe 'PSF-dependent mutators from the coverage allowlist (real package + PSF
             $out  = Join-Path $script:Dir 'splash.msix'
             $png  = Join-Path $script:Dir 'splash.png'
             [IO.File]::WriteAllBytes($png, $script:MsixFixturePngBytes)
+            $ps1  = Join-Path $script:Dir 'splash-setup.ps1'
+            Set-Content -LiteralPath $ps1 -Value 'exit 0'
             $frf = New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/App/' -Patterns '.*\.log'
-            Add-MsixPsfV2 -PackagePath $fx.PackagePath -Fixups @($frf) -OutputPath $psf -SkipSigning
+            Add-MsixPsfV2 -PackagePath $fx.PackagePath -Fixups @($frf) -OutputPath $psf -SkipSigning `
+                -AppOptions @(New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'splash-setup.ps1') -AdditionalFiles $ps1
             { Add-MsixSplashScreen -PackagePath $psf -ImagePath $png -AppId 'App' `
                   -OutputPath $out -SkipSigning } | Should -Not -Throw
             Test-Path -LiteralPath $out | Should -BeTrue
@@ -322,7 +327,7 @@ Describe 'Configuration setters from the coverage allowlist' -Tag 'MutatorCovera
                 Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
 
                 $script = Join-Path $work 'probe.ps1'
-                Set-Content -LiteralPath $script -Value 'Write-Output "probe"' -Encoding utf8BOM
+                [IO.File]::WriteAllText($script, 'Write-Output "probe"', [Text.UTF8Encoding]::new($true))
                 Set-MsixScriptSignature -ScriptPath $script -Pfx $pfx -PfxPassword $pw
 
                 (Get-AuthenticodeSignature -LiteralPath $script).SignerCertificate.Subject |

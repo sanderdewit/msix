@@ -190,7 +190,7 @@
 
                 $psfArgs = @{
                     PackagePath  = $scratch
-                    Fixups       = $Config.PSF.Fixups
+                    Fixups       = @($Config.PSF.Fixups | Where-Object { $_ })     # none is an empty list, not $null
                     SkipSigning  = $true        # we sign once at the end
                 }
                 foreach ($k in 'PsfSourcePath','WorkingDirectory','AppOptions','AdditionalFiles') {
@@ -252,13 +252,11 @@
             }
             throw
         } finally {
-            if (Test-Path -LiteralPath $scratch) {
-                Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue
-            }
+            _MsixRemoveScratch -Path $scratch
         }
 
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
     }
 }
 
@@ -312,7 +310,11 @@ function _MsixMutatePackage {
 
     .PARAMETER Mutator
         Script block invoked with the workspace path as positional arg 0.
-        See DESCRIPTION for the return-value contract.
+        See DESCRIPTION for the return-value contract. It runs in this
+        module's session state and sees the variables of the function that
+        calls this helper. Don't add GetNewClosure(): Windows PowerShell 5.1
+        then rejects every unset parameter with a ValidateSet or
+        ValidatePattern ("... would no longer be valid").
 
     .PARAMETER Operation
         Short label used in the scratch filename (e.g. 'cap', 'uninstrm',
@@ -419,7 +421,7 @@ function _MsixMutatePackage {
             Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx pack'
             $packOk = $true
             if (-not $SkipSigning) {
-                Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+                _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
             }
             Move-Item -LiteralPath $scratch -Destination $target -Force
         } catch {
@@ -428,7 +430,7 @@ function _MsixMutatePackage {
             }
             throw
         } finally {
-            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+            _MsixRemoveScratch -Path $scratch
         }
 
         # Merge mutator's summary + Output into a single pscustomobject.
@@ -444,6 +446,6 @@ function _MsixMutatePackage {
         return [pscustomobject]$out
 
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
     }
 }

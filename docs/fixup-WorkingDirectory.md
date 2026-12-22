@@ -65,6 +65,15 @@ Add-MsixPsfV2 -PackagePath app.msix `
     -Pfx cert.pfx -PfxPassword 'P@ss'
 ```
 
+The script runs under the execution policy of the PC. Windows clients allow no
+scripts by default: the app then starts without the script, and nobody gets a
+message. Give the package a policy of its own with one more option. A policy that
+an administrator set with Group Policy comes first.
+
+```powershell
+    -AppOptions $start, @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }
+```
+
 Switches:
 
 | Switch                  | Effect                                                          |

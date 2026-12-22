@@ -261,7 +261,7 @@ function Update-MsixSigner {
                 $r = Invoke-MsixProcess -FilePath (_MsixToolPath -Name 'MakeAppx.exe' -Root $toolsRoot) -ArgumentList @('pack', '/p', $scratch, '/d', $workspace, '/o')
                 Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx pack'
                 $packOk = $true
-                Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+                _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
                 Move-Item -LiteralPath $scratch -Destination $outputPath -Force
                 Write-MsixLog -Level Info -Message "Done: $outputPath"
             } catch {
@@ -270,11 +270,11 @@ function Update-MsixSigner {
                 }
                 throw
             } finally {
-                if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+                _MsixRemoveScratch -Path $scratch
             }
 
         } finally {
-            Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+            _MsixRemoveScratch -Path $workspace
         }
     }
 }
@@ -381,7 +381,7 @@ function New-MsixPsfJson {
         applications = [array]$appEntries
         processes    = [array]@{
             executable = $exeName
-            fixups     = [array]$fixupConfig
+            fixups     = @(_MsixConvertToPsfFixup -Fixup (_MsixConvertToNode -Value $fixupConfig))
         }
     } | ConvertTo-Json -Depth 15
 }
@@ -511,7 +511,7 @@ function Add-MsixAlias {
 
                 # Determine the alias name from the real executable
                 $executable = $app.Executable.Replace('\', '/')
-                if ($executable -match 'PsfLauncher') {
+                if (_MsixTestPsfLauncherPath -Path $executable) {
                     # A PSF-launched app: the alias is named after the program
                     # the launcher starts for it (its PSF config.json target,
                     # e.g. pythonw.exe for Python's IDLE), not after the

@@ -1,7 +1,7 @@
 # EnvVarFixup
 
-Sets process environment variables for the packaged app at launch time, without
-needing a wrapper script.
+Gives the packaged app the environment variables it asks for, without needing a
+wrapper script.
 
 ## When to use
 
@@ -15,7 +15,7 @@ needing a wrapper script.
 ```powershell
 $env = New-MsixPsfEnvVarConfig -Variables @{
     APP_MODE     = 'packaged'
-    APP_HOME     = 'C:\\Program Files\\WindowsApps\\Contoso.App\\app'
+    APP_HOME     = 'C:\Program Files\WindowsApps\Contoso.App\app'
     LANG_DEFAULT = 'en-US'
 }
 
@@ -29,18 +29,22 @@ Generated:
 {
   "dll": "EnvVarFixup.dll",
   "config": {
-    "envVars": {
-      "APP_MODE": "packaged",
-      "APP_HOME": "C:\\Program Files\\WindowsApps\\Contoso.App\\app",
-      "LANG_DEFAULT": "en-US"
-    }
+    "envVars": [
+      { "name": "APP_MODE", "value": "packaged", "useregistry": "false" },
+      { "name": "APP_HOME", "value": "C:\\Program Files\\WindowsApps\\Contoso.App\\app", "useregistry": "false" },
+      { "name": "LANG_DEFAULT", "value": "en-US", "useregistry": "false" }
+    ]
   }
 }
 ```
 
 ## Notes
 
-- Variables set this way are visible only to processes inside the package
-  container. Other processes on the host see whatever the OS provides.
+- `Add-MsixPsfV2` and `New-MsixPsfConfig` write the list above from the table
+  you pass. Module versions before 0.75.7 wrote the table itself, and PSF then
+  did not load the fixup. Run `Add-MsixPsfV2 -Fixups @()` once on such a package
+  to correct it.
+- PSF answers the app's own request for a variable. Other processes on the host
+  see whatever the OS provides.
 - If you want PATH manipulation, prepend rather than overwrite — the host's
   PATH is still merged in for child processes.

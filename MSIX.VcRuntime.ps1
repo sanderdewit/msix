@@ -198,7 +198,7 @@ function Get-MsixVcRuntimeReference {
             MissingDebug   = $missingDebug
         }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -926,14 +926,14 @@ function Add-MsixVcRuntimeBundle {
             Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx pack'
             $packOk = $true
             if (-not $SkipSigning) {
-                Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+                _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
             }
             Move-Item -LiteralPath $scratch -Destination $target -Force
         } catch {
             if ($packOk -and $UnsignedOutputPath) { _MsixPreserveUnsigned -Scratch $scratch -Destination $UnsignedOutputPath }
             throw
         } finally {
-            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+            _MsixRemoveScratch -Path $scratch
         }
 
         foreach ($g in @($copied | Group-Object Folder)) {
@@ -949,7 +949,7 @@ function Add-MsixVcRuntimeBundle {
         }
 
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
     }
 }
 

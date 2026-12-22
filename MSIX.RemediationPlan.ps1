@@ -26,208 +26,167 @@
 #     requiredBy:   <string>
 #     notes:        <string>
 #
-# SECURITY: only cmdlets exported by this module may appear in appliedFixes.
-# The same defence-in-depth guard used by the playbook bus is applied here.
+# SECURITY: a step in appliedFixes may only change the package. The guard is
+# the one of the playbook bus: _MsixGetStepCommand.
 # =============================================================================
 
 $script:_MsixPlanVersion = 1
 
 
 # ---------------------------------------------------------------------------
-# Private: minimal YAML scalar helpers
+# Private: minimal YAML writer and reader
+# What one writes the other reads back: mappings, sequences and scalars, as
+# _MsixConvertToNode returns them. Intentionally restricted - no tags, anchors,
+# flow collections, multi-doc, or object instantiation. Same security stance as
+# ConvertFrom-MsixYamlAccelerator.
 # ---------------------------------------------------------------------------
 
 function _MsixYamlScalar([object]$val) {
     if ($null -eq $val) { return 'null' }
-    if ($val -is [bool]) { return $val.ToString().ToLower() }
-    if ($val -is [datetime])             { return $val.ToString('o') }
-    if ($val -is [System.DateTimeOffset]) { return $val.ToString('o') }
+    if ($val -is [bool] -or $val -is [switch]) { return ([bool]$val).ToString().ToLowerInvariant() }
+    if ($val -is [datetime] -or $val -is [System.DateTimeOffset]) { return $val.ToString('o') }
     if ($val -is [System.ValueType]) { return [string]$val }
+    if ($val -is [System.Collections.IDictionary]) { return '{}' }     # only an empty one gets here
+    if ($val -is [array]) { return '[]' }
     $s = [string]$val
-    # Quote strings that contain YAML special chars, leading/trailing space,
-    # or that look like YAML booleans/nulls to avoid ambiguity.
-    if ($s -match '[:#\[\]{}|>&*!,]' -or
-        $s -match '^\s|\s$' -or
-        $s -match '^(true|false|yes|no|null|~)$' -or
-        $s -eq '') {
+    if ($s -match '[\r\n\t]') {
+        return '"' + $s.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t') + '"'
+    }
+    # Unquoted only when it can be nothing but text: '1.0' would come back as
+    # the number 1, 'no' as $false, and ': ' or ' #' has a meaning of its own.
+    if ($s -notmatch '^[A-Za-z_][\w \\/.()=+-]*$' -or $s -match '\s$' -or $s -match '^(true|false|yes|no|on|off|y|n|null)$') {
         return "'" + $s.Replace("'", "''") + "'"
     }
     return $s
 }
 
-# Emit a hashtable/pscustomobject as YAML with the given indentation.
-# Returns a string (with trailing newline per line).
-function _MsixYamlBlock([object]$obj, [int]$indent) {
-    $pad = ' ' * $indent
-    $sb  = [System.Text.StringBuilder]::new()
-
-    $props = if ($obj -is [System.Collections.IDictionary]) {
-        $obj.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Key = $_.Key; Value = $_.Value } }
-    } else {
-        $obj.PSObject.Properties | Where-Object MemberType -eq 'NoteProperty' |
-            ForEach-Object { [pscustomobject]@{ Key = $_.Name; Value = $_.Value } }
-    }
-
-    foreach ($p in $props) {
-        $k = $p.Key
-        $v = $p.Value
-
-        if ($null -eq $v) {
-            $sb.AppendLine("${pad}${k}: null") | Out-Null
-
-        } elseif ($v -is [array] -or ($v -is [System.Collections.IEnumerable] -and $v -isnot [string])) {
-            $sb.AppendLine("${pad}${k}:") | Out-Null
-            $items = @($v)
-            foreach ($item in $items) {
-                if ($item -is [System.Collections.IDictionary] -or $item -is [pscustomobject]) {
-                    # First key of the nested object gets the list bullet.
-                    $inner = _MsixYamlBlock -Obj $item -Indent ($indent + 4)
-                    $lines = @($inner -split "`r?`n" | Where-Object { $_ -ne '' })
-                    if ($lines.Count -gt 0) {
-                        $sb.AppendLine("$pad  - $($lines[0].TrimStart())") | Out-Null
-                        for ($i = 1; $i -lt $lines.Count; $i++) {
-                            $sb.AppendLine("$pad    $($lines[$i].TrimStart())") | Out-Null
-                        }
-                    }
-                } else {
-                    $sb.AppendLine("$pad  - $(_MsixYamlScalar -Val $item)") | Out-Null
-                }
-            }
-
-        } elseif ($v -is [System.Collections.IDictionary] -or $v -is [pscustomobject]) {
-            $sb.AppendLine("${pad}${k}:") | Out-Null
-            $sb.Append((_MsixYamlBlock -Obj $v -Indent ($indent + 2))) | Out-Null
-
-        } else {
-            $sb.AppendLine("${pad}${k}: $(_MsixYamlScalar -Val $v)") | Out-Null
-        }
-    }
-
-    return $sb.ToString()
+function _MsixTestYamlBlock([object]$node) {
+    # Does this node take lines of its own? Empty ones are written as {} or [].
+    if ($node -is [System.Collections.IDictionary]) { return $node.PSBase.Count -gt 0 }
+    return $node -is [array] -and $node.Length -gt 0
 }
 
-
-# ---------------------------------------------------------------------------
-# Private: minimal YAML parser
-# Handles: scalar key: value, nested mappings (indented), and sequences (-).
-# Intentionally restricted — no tags, anchors, multi-doc, or object
-# instantiation. Same security stance as ConvertFrom-MsixYamlAccelerator.
-# ---------------------------------------------------------------------------
-
-function _MsixParseYaml([string[]]$Lines, [ref]$Pos, [int]$MinIndent) {
-    $result = [ordered]@{}
-
-    while ($Pos.Value -lt $Lines.Count) {
-        $rawLine = $Lines[$Pos.Value]
-        $trimmed = $rawLine.TrimStart()
-
-        # Skip blank lines and comments.
-        if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { $Pos.Value++; continue }
-
-        $currentIndent = $rawLine.Length - $trimmed.Length
-
-        # Dedent means we've left this block — return to caller.
-        if ($currentIndent -lt $MinIndent) { break }
-
-        # Sequence item at this level.
-        if ($trimmed.StartsWith('- ')) {
-            # Caller handles sequence items; break so the sequence loop in the
-            # caller can collect them.
-            break
-        }
-
-        $Pos.Value++
-
-        # Key: value
-        if ($trimmed -match '^([^:]+):\s*(.*)$') {
-            $key   = $matches[1].Trim()
-            $value = $matches[2].Trim()
-
-            if ($value -eq '' -or $value -eq 'null') {
-                # Could be a nested mapping or sequence — peek ahead.
-                if ($Pos.Value -lt $Lines.Count) {
-                    $nextRaw = $Lines[$Pos.Value]
-                    $nextTrimmed = $nextRaw.TrimStart()
-                    $nextIndent  = $nextRaw.Length - $nextTrimmed.Length
-
-                    if ($nextIndent -gt $currentIndent -and $nextTrimmed.StartsWith('- ')) {
-                        # Sequence.
-                        $seq = @()
-                        while ($Pos.Value -lt $Lines.Count) {
-                            $seqRaw  = $Lines[$Pos.Value]
-                            $seqTrim = $seqRaw.TrimStart()
-                            $seqInd  = $seqRaw.Length - $seqTrim.Length
-                            if ($seqInd -lt $nextIndent -or -not $seqTrim.StartsWith('- ')) { break }
-                            $Pos.Value++
-                            $firstVal = $seqTrim.Substring(2).Trim()
-                            # Peek for nested block after the '- ' line.
-                            if ($Pos.Value -lt $Lines.Count) {
-                                $peekRaw  = $Lines[$Pos.Value]
-                                $peekInd  = $peekRaw.Length - $peekRaw.TrimStart().Length
-                                if ($peekInd -gt $seqInd) {
-                                    # The '-' introduced a nested mapping. Parse it.
-                                    $itemObj = [ordered]@{}
-                                    # First key may be on the same line as '-'.
-                                    if ($firstVal -match '^([^:]+):\s*(.*)$') {
-                                        $fk = $matches[1].Trim(); $fv = $matches[2].Trim()
-                                        $itemObj[$fk] = if ($fv -eq '' -or $fv -eq 'null') { $null } else { _MsixUnquoteYaml -S $fv }
-                                    }
-                                    $nested = _MsixParseYaml -Lines $Lines -Pos $Pos -MinIndent ($seqInd + 1)
-                                    foreach ($nk in $nested.Keys) { $itemObj[$nk] = $nested[$nk] }
-                                    $seq += [pscustomobject]$itemObj
-                                } else {
-                                    $seq += if ($firstVal -eq 'null') { $null } else { _MsixUnquoteYaml -S $firstVal }
-                                }
-                            } else {
-                                $seq += if ($firstVal -eq 'null') { $null } else { _MsixUnquoteYaml -S $firstVal }
-                            }
-                        }
-                        $result[$key] = $seq
-                        continue
-                    } elseif ($nextIndent -gt $currentIndent) {
-                        # Nested mapping.
-                        $result[$key] = _MsixParseYaml -Lines $Lines -Pos $Pos -MinIndent $nextIndent
-                        continue
-                    }
-                }
-                $result[$key] = $null
+function _MsixYamlLine([object]$node, [int]$indent) {
+    # The lines of one mapping or sequence. Two spaces deeper per level, also
+    # inside a sequence: without that a step loses its arguments on import.
+    $pad = ' ' * $indent
+    if ($node -is [System.Collections.IDictionary]) {
+        foreach ($key in @($node.PSBase.Keys)) {
+            $value = $node[$key]
+            if (_MsixTestYamlBlock -Node $value) {
+                "$pad$(_MsixYamlScalar -Val $key):"
+                _MsixYamlLine -Node $value -Indent ($indent + 2)
             } else {
-                $result[$key] = _MsixUnquoteYaml -S $value
+                "$pad$(_MsixYamlScalar -Val $key): $(_MsixYamlScalar -Val $value)"
             }
         }
+        return
     }
-    return $result
+    foreach ($item in $node) {
+        if (_MsixTestYamlBlock -Node $item) {
+            # The dash stands in the indentation of the item's first line.
+            $lines = @(_MsixYamlLine -Node $item -Indent ($indent + 2))
+            "$pad- $($lines[0].Substring($indent + 2))"
+            $lines | Select-Object -Skip 1
+        } else {
+            "$pad- $(_MsixYamlScalar -Val $item)"
+        }
+    }
+}
+
+function _MsixParseYaml([string[]]$Lines, [ref]$Pos, [int]$MinIndent) {
+    # The mapping ([ordered]) or sequence (array) that starts at $Pos, or $null
+    # when the next line is indented less than $MinIndent. A line that has no
+    # place is an error: skipping it would run a step with other arguments than
+    # the reviewer read in the file.
+    $level = -1
+    $list  = $null
+    $map   = [ordered]@{}
+    while ($Pos.Value -lt $Lines.Count) {
+        $line = $Lines[$Pos.Value]
+        $text = $line.Trim()
+        if ($text -eq '' -or $text.StartsWith('#')) { $Pos.Value++; continue }
+        $indent = $line.Length - $line.TrimStart().Length
+        $isItem = $text -match '^-(\s|$)'
+        if ($level -lt 0) {
+            if ($indent -lt $MinIndent) { return $null }
+            $level = $indent
+            if ($isItem) { $list = [System.Collections.Generic.List[object]]::new() }
+        }
+        if ($indent -lt $level) { break }
+        if ($indent -eq $level -and $null -ne $list -and -not $isItem) { break }     # the next key of the mapping around it
+        if ($indent -gt $level -or ($isItem -and $null -eq $list)) {
+            throw "Line $($Pos.Value + 1) is not where it can belong: '$text'"
+        }
+
+        $key = $null
+        if ($null -ne $list) {
+            $value = $text.Substring(1).Trim()
+            if ($value -match '^-\s' -or $value -match "^('[^']*'|`"[^`"]*`"|[^:'`"\[{][^:]*):(\s|$)") {
+                # "- key: value" is the first line of a mapping: read it as one,
+                # with a space where the dash is.
+                $Lines[$Pos.Value] = (' ' * ($indent + 1)) + $line.Substring($indent + 1)
+                $list.Add((_MsixParseYaml -Lines $Lines -Pos $Pos -MinIndent ($level + 1)))
+                continue
+            }
+        } elseif ($text -match "^(?<key>'(?:[^']|'')*'|`"[^`"]*`"|[^:'`"][^:]*):\s*(?<value>.*)$") {
+            $value = $Matches['value']
+            $key   = $Matches['key'].Trim()
+            if ($key -match "^['`"]") { $key = _MsixUnquoteYaml -S $key }
+            if ($map.Contains($key)) { throw "Line $($Pos.Value + 1) repeats the key '$key'." }
+        } else {
+            throw "Line $($Pos.Value + 1) is not a 'key: value' pair: '$text'"
+        }
+        $Pos.Value++
+
+        if ($value -match '^[|>][+-]?$') {
+            # A block of text, as a reviewer may type for the approval notes.
+            $block = [System.Collections.Generic.List[string]]::new()
+            while ($Pos.Value -lt $Lines.Count) {
+                $next = $Lines[$Pos.Value]
+                if ($next.Trim() -and $next.Length - $next.TrimStart().Length -le $level) { break }
+                $block.Add($next.Trim())
+                $Pos.Value++
+            }
+            $parsed = ($block -join $(if ($value.StartsWith('|')) { "`n" } else { ' ' })).Trim()
+        } elseif ($value) {
+            $parsed = _MsixUnquoteYaml -S $value
+        } else {
+            # A nested block, or nothing. A sequence may stand at the
+            # indentation of its key.
+            $next = $Pos.Value
+            while ($next -lt $Lines.Count -and $Lines[$next] -match '^\s*(#|$)') { $next++ }
+            $deeper = $level + 1
+            if ($null -eq $list -and $next -lt $Lines.Count -and $Lines[$next] -match "^ {$level}-(\s|$)") { $deeper = $level }
+            $parsed = _MsixParseYaml -Lines $Lines -Pos $Pos -MinIndent $deeper
+        }
+        if ($null -ne $list) { $list.Add($parsed) } else { $map[$key] = $parsed }
+    }
+    if ($null -ne $list) { return , $list.ToArray() }
+    if ($level -lt 0) { return $null }
+    return $map
 }
 
 function _MsixUnquoteYaml([string]$s) {
     $s = $s.Trim()
-    if ($s.StartsWith("'") -and $s.EndsWith("'")) {
+    if ($s.Length -ge 2 -and $s.StartsWith("'") -and $s.EndsWith("'")) {
         return $s.Substring(1, $s.Length - 2).Replace("''", "'")
     }
-    if ($s.StartsWith('"') -and $s.EndsWith('"')) {
-        return $s.Substring(1, $s.Length - 2).Replace('\"', '"')
+    if ($s.Length -ge 2 -and $s.StartsWith('"') -and $s.EndsWith('"')) {
+        return [regex]::Replace($s.Substring(1, $s.Length - 2), '\\([\\"nrt])', {
+            param($m)
+            switch -CaseSensitive ($m.Groups[1].Value) { 'n' { "`n" } 'r' { "`r" } 't' { "`t" } default { $_ } }
+        })
     }
-    if ($s -eq 'null' -or $s -eq '~') { return $null }
-    if ($s -match '^\d+\.\d+$') { return [double]$s }
-    if ($s -match '^\d+$') { return [int]$s }
+    if ($s -in '', 'null', '~') { return $null }
+    if ($s -eq '{}') { return [ordered]@{} }
+    if ($s -eq '[]') { return , @() }
+    if ($s -match '^-?\d+\.\d+$')  { return [double]$s }
+    if ($s -match '^-?\d{1,9}$')    { return [int]$s }
+    if ($s -match '^-?\d{10,18}$')  { return [long]$s }
     if ($s -in 'true','yes') { return $true }
     if ($s -in 'false','no') { return $false }
     return $s
-}
-
-
-# ---------------------------------------------------------------------------
-# Private: cmdlet safety guard — same pattern as Invoke-MsixPlaybook.
-# ---------------------------------------------------------------------------
-function _MsixGuardPlanCmdlet([string]$CmdletName, [int]$StepIndex) {
-    $cmd = Get-Command -Name $CmdletName -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        throw "appliedFixes[$StepIndex] references unknown cmdlet '$CmdletName'."
-    }
-    if ($cmd.Source -ne 'MSIX' -and $cmd.ModuleName -ne 'MSIX') {
-        throw "appliedFixes[$StepIndex] references '$CmdletName' which is not from the MSIX module (source: $($cmd.Source)). Execution blocked."
-    }
-    return $cmd
 }
 
 
@@ -243,9 +202,7 @@ function New-MsixRemediationPlan {
 
     .DESCRIPTION
         Constructs the structured plan object that Export-MsixRemediationPlan
-        serialises and Invoke-MsixRemediationPlan replays.  You can build the
-        plan from the output of Invoke-MsixAutoFixFromAnalysis -DryRun, or
-        construct it manually.
+        serialises and Invoke-MsixRemediationPlan replays.
 
     .PARAMETER PackagePath
         Package the plan targets. Used to compute the identity fingerprint
@@ -256,16 +213,18 @@ function New-MsixRemediationPlan {
         motivated the fixes. Stored for audit purposes only — not replayed.
 
     .PARAMETER AppliedFixes
-        Array of hashtables, each with 'Cmdlet' and 'Args' keys. This is the
-        same shape produced by Invoke-MsixAutoFixFromAnalysis when -DryRun is
-        set (the plan's Stages property). Example:
+        Array of hashtables, each with 'Cmdlet' and 'Args' keys. The cmdlet is
+        one of the module's Add-, Import-, Remove-, Set- and Update- commands
+        that change a package. Example:
           @{ Cmdlet = 'Add-MsixPsfV2'; Args = @{ WorkingDirectory = 'VFS\...' } }
 
     .OUTPUTS
         [pscustomobject] with PSTypeName 'MsixRemediationPlan'.
         .EXAMPLE
-        # Turn analysis findings into a reviewable plan file
-        New-MsixRemediationPlan -PackagePath app.msix -OutputPath plan.json
+        # A plan with one step, written to a file for review
+        New-MsixRemediationPlan -PackagePath app.msix -AppliedFixes @{
+            Cmdlet = 'Add-MsixCapability'; Args = @{ Names = 'internetClient' }
+        } | ForEach-Object { Export-MsixRemediationPlan -Plan $_ -Path plan.yaml }
 
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -352,9 +311,12 @@ function Export-MsixRemediationPlan {
         [Parameter(Mandatory)] [string]$Path
     )
 
-    $yaml = "# MSIX Remediation Plan - do not edit version or packageFingerprint`n"
-    $yaml += "remediation:`n"
-    $yaml += _MsixYamlBlock -Obj $Plan -Indent 2
+    $yaml = @(
+        '# MSIX Remediation Plan - do not edit version or packageFingerprint'
+        'remediation:'
+        _MsixYamlLine -Node (_MsixConvertToNode -Value $Plan) -Indent 2
+        ''
+    ) -join "`n"
 
     if ($PSCmdlet.ShouldProcess($Path, 'Write remediation plan')) {
         [IO.File]::WriteAllText($Path, $yaml, [Text.UTF8Encoding]::new($false))
@@ -372,8 +334,9 @@ function Import-MsixRemediationPlan {
         Reads and validates the YAML produced by Export-MsixRemediationPlan.
         Validation checks:
           - version field is present and equals the current schema version.
-          - appliedFixes cmdlets are all known AND from the MSIX module.
-          - Required top-level keys are present.
+          - appliedFixes cmdlets are all commands of this module that change
+            a package.
+          - Required top-level keys are present, and every line is understood.
 
         Refuses to load a plan that fails any of these checks so a tampered
         or stale plan is caught before Invoke-MsixRemediationPlan runs.
@@ -385,7 +348,7 @@ function Import-MsixRemediationPlan {
         [pscustomobject] with PSTypeName 'MsixRemediationPlan'.
         .EXAMPLE
         # Load a saved remediation plan for review or replay
-        $plan = Import-MsixRemediationPlan -Path .\plan.json
+        $plan = Import-MsixRemediationPlan -Path .\plan.yaml
 
     #>
     [CmdletBinding()]
@@ -408,8 +371,10 @@ function Import-MsixRemediationPlan {
         throw "Invalid remediation plan: missing 'remediation:' root key."
     }
 
-    $pos   = [ref]$startIdx
-    $inner = _MsixParseYaml -Lines $lines -Pos $pos -MinIndent 2
+    $pos = [ref]$startIdx
+    try { $inner = _MsixParseYaml -Lines $lines -Pos $pos -MinIndent 1 }
+    catch { throw "Invalid remediation plan '$Path'. $($_.Exception.Message)" }
+    if ($inner -isnot [System.Collections.IDictionary]) { throw "Invalid remediation plan: 'remediation:' has no keys." }
 
     # --- Schema validation ---
     foreach ($req in 'version','generatedAt','generatedBy','packageFingerprint','appliedFixes') {
@@ -421,12 +386,15 @@ function Import-MsixRemediationPlan {
         throw ("Remediation plan version {0} is not supported (expected {1})." -f $inner['version'], $script:_MsixPlanVersion)
     }
 
-    $fixes = @($inner['appliedFixes'])
+    $fixes = @($inner['appliedFixes'] | Where-Object { $null -ne $_ })
     for ($i = 0; $i -lt $fixes.Count; $i++) {
         $fix = $fixes[$i]
-        $name = if ($fix -is [hashtable]) { $fix['cmdlet'] } else { $fix.cmdlet }
-        if (-not $name) { throw "appliedFixes[$i] is missing the 'cmdlet' key." }
-        _MsixGuardPlanCmdlet -CmdletName $name -StepIndex $i | Out-Null
+        if ($fix -isnot [System.Collections.IDictionary] -or -not $fix['cmdlet']) { throw "appliedFixes[$i] is missing the 'cmdlet' key." }
+        $unexpected = @($fix.PSBase.Keys | Where-Object { $_ -notin 'cmdlet', 'args' })
+        if ($unexpected -or ($fix['args'] -and $fix['args'] -isnot [System.Collections.IDictionary])) {
+            throw "appliedFixes[$i] ($($fix['cmdlet'])) may only have 'cmdlet' and 'args', with the arguments indented under 'args'. Module versions before 0.75.7 wrote arguments without their indentation; export such a plan again. Found: $(@($fix.PSBase.Keys) -join ', ')."
+        }
+        $null = _MsixGetStepCommand -Name $fix['cmdlet'] -Step "appliedFixes[$i]"
     }
 
     # --- Reconstruct the plan object ---
@@ -482,7 +450,8 @@ function Test-MsixRemediationPlan {
         Checks:
           1. Package identity (Name + Publisher) still matches the fingerprint
              recorded in the plan.
-          2. Every cmdlet in appliedFixes is still exported by the module.
+          2. Every cmdlet in appliedFixes is still a command of this module
+             that changes a package.
           3. The SHA-256 of the package matches (with -StrictFingerprint).
 
         Returns a structured result so callers can decide whether to proceed.
@@ -502,7 +471,7 @@ function Test-MsixRemediationPlan {
         [pscustomobject] @{ IsValid; Errors[] }.
         .EXAMPLE
         # Validate a plan file without executing it
-        Test-MsixRemediationPlan -Path .\plan.json
+        Test-MsixRemediationPlan -Plan (Import-MsixRemediationPlan .\plan.yaml) -PackagePath app.msix
 
     #>
     [CmdletBinding()]
@@ -539,7 +508,7 @@ function Test-MsixRemediationPlan {
     $i = 0
     foreach ($fix in @($Plan.appliedFixes)) {
         $name = if ($fix -is [hashtable]) { $fix['cmdlet'] } else { $fix.cmdlet }
-        try { _MsixGuardPlanCmdlet -CmdletName $name -StepIndex $i | Out-Null }
+        try { $null = _MsixGetStepCommand -Name $name -Step "appliedFixes[$i]" }
         catch { $errors.Add($_.Exception.Message) }
         $i++
     }
@@ -562,9 +531,12 @@ function Invoke-MsixRemediationPlan {
 
           1. Validate the plan against the package (Test-MsixRemediationPlan).
              Throw if validation fails.
-          2. For each fix step, verify the cmdlet is from this module.
+          2. For each fix step, verify that the cmdlet is a command of this
+             module that changes a package, and that its arguments set no
+             other package, output file or certificate.
           3. Force -SkipSigning on every intermediate step.
-          4. Sign once at the end (unless -SkipSigning is set).
+          4. Sign once at the end (unless -SkipSigning is set), with -Pfx or
+             else a certificate from the certificate store.
 
         -DryRun prints the resolved call sequence without executing anything.
 
@@ -616,53 +588,44 @@ function Invoke-MsixRemediationPlan {
     $fixes = @($Plan.appliedFixes | Where-Object { $_ })
     Write-MsixLog -Level Info -Message "Remediation plan: $($fixes.Count) step(s) from '$($Plan.generatedBy)'"
 
+    $current = if ($OutputPath) { $OutputPath } else { $PackagePath }
+
+    # Check every step before the first one changes anything.
+    $i = -1
+    $calls = @(foreach ($fix in $fixes) {
+        $i++
+        $cmd = _MsixGetStepCommand -Name $fix.cmdlet -Step "appliedFixes[$i]"
+        [pscustomobject]@{
+            Command  = $cmd
+            Argument = _MsixGetStepArgument -Command $cmd -Argument $fix.args -PackagePath $current -Step "appliedFixes[$i]"
+        }
+    })
+
     if ($DryRun) {
-        foreach ($fix in $fixes) {
-            $name = if ($fix -is [hashtable]) { $fix['cmdlet'] } else { $fix.cmdlet }
-            $argMap = if ($fix -is [hashtable]) { $fix['args'] } else { $fix.args }
-            $argsStr = if ($argMap) { ($argMap.GetEnumerator() | ForEach-Object { "-$($_.Key) '$($_.Value)'" }) -join ' ' } else { '' }
-            Write-MsixLog -Level Info -Message "  [DryRun] $name $argsStr"
+        foreach ($call in $calls) {
+            $argsStr = ($call.Argument.GetEnumerator() | Sort-Object Key | ForEach-Object { "-$($_.Key) '$($_.Value)'" }) -join ' '
+            Write-MsixLog -Level Info -Message "  [DryRun] $($call.Command.Name) $argsStr"
         }
         return
     }
 
-    $current = if ($OutputPath -and $OutputPath -ne $PackagePath) {
-        if ($PSCmdlet.ShouldProcess($OutputPath, 'Copy package for remediation')) {
-            Copy-Item -LiteralPath $PackagePath -Destination $OutputPath -Force
-        }
-        $OutputPath
-    } else { $PackagePath }
+    if ($current -ne $PackagePath -and $PSCmdlet.ShouldProcess($current, 'Copy package for remediation')) {
+        Copy-Item -LiteralPath $PackagePath -Destination $current -Force
+    }
 
     $i = 0
-    foreach ($fix in $fixes) {
+    foreach ($call in $calls) {
         $i++
-        $name   = if ($fix -is [hashtable]) { $fix['cmdlet'] } else { $fix.cmdlet }
-        $argMap = if ($fix -is [hashtable]) { $fix['args']   } else { $fix.args   }
-
-        $cmd = _MsixGuardPlanCmdlet -CmdletName $name -StepIndex ($i - 1)
-
-        $callArgs = [ordered]@{}
-        if ($argMap) { foreach ($k in $argMap.Keys) { $callArgs[$k] = $argMap[$k] } }
-
-        if (-not $callArgs.ContainsKey('PackagePath') -and $cmd.Parameters.ContainsKey('PackagePath')) {
-            $callArgs['PackagePath'] = $current
-        }
-        if ($cmd.Parameters.ContainsKey('SkipSigning') -and -not $callArgs.ContainsKey('SkipSigning')) {
-            $callArgs['SkipSigning'] = $true
-        }
-
-        Write-MsixLog -Level Info -Message "  Step $i / $($fixes.Count): $name"
-        if ($PSCmdlet.ShouldProcess($current, "Remediation plan step ${i}: $name")) {
+        $cmd      = $call.Command
+        $callArgs = $call.Argument
+        Write-MsixLog -Level Info -Message "  Step $i / $($calls.Count): $($cmd.Name)"
+        if ($PSCmdlet.ShouldProcess($current, "Remediation plan step ${i}: $($cmd.Name)")) {
             & $cmd @callArgs
         }
     }
 
     # --- Final sign ---
-    if (-not $SkipSigning -and $Pfx) {
-        if ($PSCmdlet.ShouldProcess($current, 'Sign package')) {
-            Invoke-MsixSigning -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
-        }
-    } elseif (-not $SkipSigning -and -not $Pfx) {
-        Write-MsixLog -Level Warning -Message 'No -Pfx supplied - package left unsigned. Pass -SkipSigning to suppress this warning.'
+    if (-not $SkipSigning -and $PSCmdlet.ShouldProcess($current, 'Sign package')) {
+        _MsixSignPackage -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
     }
 }

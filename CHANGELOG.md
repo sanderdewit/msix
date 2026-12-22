@@ -5,6 +5,135 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.7 - 2026-12-22 — Bug fixes from a review of the whole module
+
+A review of 0.75.6 found 25 bugs. This release fixes them, and the related ones that turned up
+along the way. Each of the 25 has a test that fails on 0.75.6, most of them on a real package.
+The PSF, COM, nested-package, bundle and Process Monitor fixes were also run in Windows Sandbox.
+
+### Fixed: signing, Windows PowerShell 5.1 and previews
+
+- **No cmdlet could sign with a certificate from the certificate store.** Without `-Pfx` and
+  `-SkipSigning` every package change was unpacked, made and repacked, and then failed on "Cannot
+  bind argument to parameter 'Pfx' because it is an empty string". Now the certificate that has
+  the package's publisher as its subject signs it. `-PfxPassword` without `-Pfx` is an error:
+  `-Pfx` most likely got an unset variable then.
+- **`Invoke-MsixSigning` without `-Pfx` took the wrong certificate** when the store holds more
+  than one. `signtool` chose the one that is valid longest, and Windows only accepts the one of the
+  package's publisher: "An unexpected internal error has occurred". The module looks that one up
+  now, first in the user's store and then in the computer's.
+- **`Add-MsixCapability` and `Update-MsixPackageVersion` failed on Windows PowerShell 5.1** unless
+  `-Namespace` or `-NewVersion` was given: "The attribute cannot be added because variable
+  Namespace with value  would no longer be valid". The AutoFix stage that removes a bundled
+  runtime was built the same way.
+- **Every `-WhatIf` run left the unpacked package in the TEMP folder**, because the clean-up
+  followed `-WhatIf` too.
+
+### Fixed: Package Support Framework
+
+- **Only the first application of a package got PSF.** The others started without any fixup. Now
+  every application gets the launcher, except the Chromium-based ones, which do not work with
+  PSF. When the programs are in different folders, the PSF files go to the package root.
+- **A 64-bit program outside a folder with `x64` in its name got the 32-bit PSF files**, so no
+  fixup could load in it. The program itself decides now, not its path.
+- **The settings of `EnvVarFixup`, `DynamicLibraryFixup` and `RegLegacyFixups` were written in a
+  form that PSF does not read.** PSF then loads none of the program's fixups, also not the others.
+  `Add-MsixPsfV2` and `New-MsixPsfConfig` write PSF's own form now. The builder cmdlets take the
+  same parameters as before, and registry patterns such as `SOFTWARE\Contoso\*` become the
+  expression that PSF wants. A package with the old form is corrected, with a warning, the next
+  time PSF is added to it: `Add-MsixPsfV2 -Fixups @()` is enough.
+- **A second `Add-MsixPsfV2` broke or lost settings.** With the program in the package root the
+  launcher started itself. In any package `-AppOptions`, `-WorkingDirectory` and new settings for
+  a fixup that was already there were ignored. They are merged now.
+- **`-AppOptions` dropped the launcher settings it did not know.** One of them,
+  `scriptExecutionMode`, decides whether a start script runs at all on a PC with the default
+  execution policy, which allows no scripts. They are written to `config.json` now.
+- **`Remove-MsixPsf` could leave an app that no longer starts**, when the app has a `config.json`
+  of its own. It took the first one in the package, could not restore the program, and removed
+  PSF anyway. It reads the launcher's `config.json` now, and stops without a change when it
+  cannot restore every application. `Add-MsixSplashScreen` picked the wrong file in the same way.
+- **`Add-MsixPsfV2 -WhatIf` ended in "PSF config not found"** instead of a preview.
+- **`Install-MsixPsfBinary` could install PSF's debug build**, whose files need the debug runtime
+  that comes with Visual Studio. It skips that download now.
+
+### Fixed: manifest changes
+
+- **A capability could not be added next to a `DeviceCapability`** such as `microphone`: the new
+  element came last, and MakeAppx rejects that order. Every cmdlet that adds a capability now
+  puts it in its place.
+- **Changes that need a new namespace failed when the manifest has no `IgnorableNamespaces`**,
+  which is optional.
+- **`Add-MsixComServerExtension` wrote an entry that Windows does not know.** MakeAppx refused it
+  for a package with a `MaxVersionTested` of build 20348 or later, and with a lower one the class
+  was never registered. The entry follows the schema now, only accepts a `.dll`, and raises
+  `MaxVersionTested` to 20348, the first build that knows it.
+
+### Fixed: AutoFix, scanners and reports
+
+- **`Invoke-MsixAutoFixLoop` hung and took gigabytes of memory** as soon as there was something to
+  fix: it turned the script blocks of the plan into JSON. `-StopOn NoNewFixes` never stopped it,
+  and `-DryRun` failed when `-OutputPath` was given.
+- **`-DeduplicateBundledRuntime` deleted the app's own files** when the app is self-contained: its
+  programs share a folder with the .NET or Python runtime. Such a runtime stays now, with a
+  warning.
+- **A leftover uninstaller turned off file system write virtualization** for the whole app. It no
+  longer counts as proof that the app writes to its own folder.
+- **With two or more nested packages none was merged.** Each one is now, and a package without a
+  shell extension, such as a bundle or a framework, is left alone.
+- **COM servers in captured packages were never found**: their path has a token such as
+  `[{ProgramFilesX64}]`, which this scanner did not know.
+- **`Get-MsixCompatibilityReport` kept one suggested fix of each kind**, and AutoFix applied only
+  that one.
+- **`Invoke-MsixAutoFix` with only `-PsfAppOptions` failed**, and so did a pipeline whose `PSF`
+  part has no `Fixups`.
+- **`Compare-MsixTrace -ProcessName` hid every failure in a text trace.** Such a trace holds no
+  process names, so the filter is not applied to it, with a warning.
+- **`Invoke-MsixProcMonCapture` recorded `cmd.exe` instead of the app**, and
+  `Get-MsixProcMonFailure` could not read any capture: Process Monitor stopped before it wrote
+  the export. The capture now starts the app itself, when Process Monitor is ready.
+
+### Fixed: nested packages, plans, playbooks and bundles
+
+- **`Import-MsixSparseShellExtension` renamed files**: a package stores `My File.dll` as
+  `My%20File.dll`, and the merged file kept that name. It also left out the shell extension that
+  a sparse package declares inside its application, as Notepad++ and VS Code do.
+- **`Invoke-MsixRemediationPlan` failed at the first step of every plan**, and an exported plan
+  with arguments could not be imported again.
+- **A playbook could start any program**, although it is meant to hold only package changes. See
+  Changed.
+- **`Invoke-MsixBundleOperation` gave the bundle a version made from today's date.** It keeps its
+  version now, follows the packages when the operation raises theirs, or takes `-BundleVersion`.
+
+### Measured
+
+Windows Sandbox (build 26100) with small test programs that report what they can do, PSF from
+TMurgent, and the same packages made by 0.75.6 and 0.75.7:
+
+- **A 64-bit and a 32-bit program in one package, with four fixups**: with 0.75.6 the 64-bit one
+  ran without any PSF file and the other one was not wrapped. With 0.75.7 all four fixups load and
+  work in both. A package that 0.75.6 made works after `Add-MsixPsfV2 -Fixups @()` of 0.75.7.
+- **PSF's release build needs the VC++ runtime.** Without it the app starts, but no fixup loads.
+  Run `Add-MsixVcRuntimeBundle` after `Add-MsixPsfV2`.
+- **COM**: the class of `Add-MsixComServerExtension` can be created inside the app now. Before, it
+  was not registered (`0x80040154`). The same goes for Notepad++'s own `NppShell.msix`, merged
+  with `Import-MsixSparseShellExtension`.
+- **Bundles**: Windows compares the versions of the packages in a bundle, not of the bundle. The
+  vendor's next bundle installed over a changed one with either version.
+- **Process Monitor**: the capture of an app that may not write to its own folder holds that
+  failure, and `Get-MsixProcMonFailure` returns it.
+
+### Changed
+
+- **Playbooks and remediation plans** are read as data. A step can only be one of the module's
+  package-changing cmdlets, and it cannot set the package, the output file or the certificate. All
+  steps are checked before the first one runs.
+- **Plans that an older version exported with step arguments must be exported again.** A line that
+  the reader does not understand is an error now, not skipped. Without `-Pfx` a plan signs from
+  the certificate store.
+- `Expand-MsixBundle`, `New-MsixBundle` and `Invoke-MsixBundleOperation` were defined twice. The
+  copies that never ran are gone.
+- CI runs the tests on real packages on Windows PowerShell 5.1 as well.
+
 ## v0.75.6 - 2026-11-28 — VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports
 
 Three gaps that 0.75.5's real import tables made visible in the top-500 WinGet sweep.

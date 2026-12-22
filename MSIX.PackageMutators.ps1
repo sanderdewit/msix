@@ -136,9 +136,9 @@ function Add-MsixCapability {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
         Justification = 'ShouldProcess is invoked inside _MsixMutatePackage; PSSA cannot trace it through the scriptblock dispatch (issue #37).')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Names',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Namespace',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
@@ -162,37 +162,15 @@ function Add-MsixCapability {
             $null = Test-MsixManifest -Path "$workspace\AppxManifest.xml"
             [xml]$manifest = Get-MsixManifest -Path "$workspace\AppxManifest.xml"
 
-            $caps = $manifest.Package.Capabilities
-            if (-not $caps) {
-                $caps = $manifest.CreateElement('Capabilities', $manifest.Package.NamespaceURI)
-                $null = $manifest.Package.AppendChild($caps)
-            }
-
             $added = @()
             foreach ($name in $Names) {
                 # Explicit -Namespace overrides the lookup table; otherwise use it.
                 $ns = if ($Namespace) { $Namespace } else { $script:KnownCapabilities[$name] }
-                # Idempotency: match by LocalName + Name attribute regardless of prefix
-                $existing = $caps.ChildNodes | Where-Object {
-                    ($_.LocalName -eq 'Capability') -and ($_.'Name' -eq $name)
+                # Idempotent: matched by element and Name, whatever the prefix.
+                if (-not (_MsixAddManifestCapability -Manifest $manifest -Name $name -Namespace $(if ($ns) { $ns } else { 'standard' }))) { continue }
+                if (-not $ns) {
+                    Write-MsixLog -Level Warning -Message "Capability '$name' is not in the known-capabilities table (MSIX.Heuristics.ps1#KnownCapabilities). Creating a plain <Capability> element (standard namespace). If this is a uap/rescap capability, the install may fail at deployment time — verify against https://learn.microsoft.com/en-us/windows/uwp/packaging/app-capability-declarations and either add it to the lookup table or pass -Namespace explicitly."
                 }
-                if ($existing) {
-                    Write-MsixLog -Level Info -Message "Capability already present: $name"
-                    continue
-                }
-                if ($ns -and $ns -ne 'standard') {
-                    Add-MsixManifestNamespace -Manifest $manifest -Prefix $ns
-                    $nsUri = Get-MsixManifestNamespaceUri -Prefix $ns
-                    $node  = $manifest.CreateElement("${ns}:Capability", $nsUri)
-                } else {
-                    if (-not $ns) {
-                        Write-MsixLog -Level Warning -Message "Capability '$name' is not in the known-capabilities table (MSIX.Heuristics.ps1#KnownCapabilities). Creating a plain <Capability> element (standard namespace). If this is a uap/rescap capability, the install may fail at deployment time — verify against https://learn.microsoft.com/en-us/windows/uwp/packaging/app-capability-declarations and either add it to the lookup table or pass -Namespace explicitly."
-                    }
-                    $node = $manifest.CreateElement('Capability', $manifest.Package.NamespaceURI)
-                }
-                $node.SetAttribute('Name', $name)
-                $null = $caps.AppendChild($node)
-                Write-MsixLog -Level Info -Message "Capability added: $name"
                 $added += $name
             }
 
@@ -200,7 +178,7 @@ function Add-MsixCapability {
 
             Save-MsixManifest -Manifest $manifest -Path "$workspace\AppxManifest.xml"
             @{ CapabilitiesAdded = $added }
-        }.GetNewClosure()
+        }
 }
 #endregion
 
@@ -680,9 +658,9 @@ function Remove-MsixUninstallerArtifact {
         when nothing matched.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'UninstallKeyFilter',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure() (issue #37).')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope (issue #37).')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'KeepRegistry',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure() (issue #37).')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope (issue #37).')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
@@ -792,7 +770,7 @@ function Remove-MsixUninstallerArtifact {
             if ($strip.Kept.Count)            { $summary['FilesKept']        = @($strip.Kept) }
             if ($strip.ManifestChanges.Count) { $summary['ManifestElementsRemoved'] = @($strip.ManifestChanges) }
             $summary
-        }.GetNewClosure()
+        }
 }
 
 function Remove-MsixUpdaterArtifact {
@@ -944,7 +922,7 @@ function Remove-MsixUpdaterArtifact {
             if ($strip.Kept.Count)            { $summary['FilesKept']        = @($strip.Kept) }
             if ($strip.ManifestChanges.Count) { $summary['ManifestElementsRemoved'] = @($strip.ManifestChanges) }
             $summary
-        }.GetNewClosure()
+        }
 }
 
 function Remove-MsixShellRegistryArtifact {
@@ -1169,7 +1147,7 @@ function Remove-MsixShellRegistryArtifact {
             Write-MsixLog -Level Info -Message "Legacy shell registry entries removed: $($removedKeys.Count)"
             $removedKeys | ForEach-Object { Write-MsixLog -Level Info -Message "  $_" }
             @{ KeysRemoved = $removedKeys }
-        }.GetNewClosure()
+        }
 }
 #region Splash screen ------------------------------------------------------
 
@@ -1184,6 +1162,10 @@ function Add-MsixSplashScreen {
         Copies -ImagePath next to the existing config.json (the one created by
         Add-MsixPsfV2) and patches the targeted application's startScript
         section to reference it. Repacks + re-signs unless -SkipSigning.
+
+        The application needs a start script already: PSF does not start an app
+        whose startScript names no script. Add one first with
+        Add-MsixStandardScript, or with Add-MsixPsfV2 -AppOptions.
 
         Idempotent: re-running with the same -ImagePath / -AppId overwrites
         the splashImage entry to match.
@@ -1212,7 +1194,7 @@ function Add-MsixSplashScreen {
         SecureString password for the .pfx.
 
     .EXAMPLE
-        # Standalone use after Add-MsixPsfV2 has injected PSF
+        # Standalone use after Add-MsixPsfV2 has injected PSF with a start script
         Add-MsixSplashScreen -PackagePath app.msix `
             -ImagePath .\splash.png -AppId App `
             -Pfx cert.pfx -PfxPassword $pw
@@ -1221,6 +1203,7 @@ function Add-MsixSplashScreen {
         # As part of an Invoke-MsixAutoFix run (sign-once pattern)
         Invoke-MsixAutoFix -PackagePath app.msix `
             -PsfFixups @(New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log') `
+            -PsfAppOptions @(New-MsixPsfStartScriptConfig -AppId App -ScriptPath setup.ps1) `
             -SplashImagePath .\splash.png -SplashAppId App `
             -Pfx cert.pfx -PfxPassword $pw
 
@@ -1232,7 +1215,7 @@ function Add-MsixSplashScreen {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
         Justification = 'ShouldProcess is invoked inside _MsixMutatePackage; PSSA cannot trace it through the scriptblock dispatch (issue #40).')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'AppId',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
@@ -1258,32 +1241,27 @@ function Add-MsixSplashScreen {
         -Mutator {
             param($workspace)
 
-            # Find config.json — should be next to PsfLauncher
-            $cfgPaths = @(Get-ChildItem -LiteralPath $workspace -Recurse -Filter 'config.json' -ErrorAction SilentlyContinue)
-            if (-not $cfgPaths) { throw 'config.json not found; run Add-MsixPsfV2 first.' }
-            $cfgPath = $cfgPaths[0].FullName
-            # NOT Split-Path -LiteralPath ... -Parent: those two parameters sit
-            # in different parameter sets and always throw 'Parameter set cannot
-            # be resolved' (bug found by the #102 coverage tests).
-            $cfgDir  = [IO.Path]::GetDirectoryName($cfgPath)
+            # The PSF config of this Application, not the first config.json in
+            # the package: that one can be the app's own.
+            [xml]$manifest = Get-MsixManifest -Path (Join-Path -Path $workspace -ChildPath 'AppxManifest.xml')
+            $app = Get-MsixManifestApplication -Manifest $manifest -All |
+                Where-Object { $_.GetAttribute('Id') -eq $AppId } | Select-Object -First 1
+            if (-not $app) { throw "The package has no Application with Id '$AppId'." }
+            $psf = _MsixFindPsfConfig -Workspace $workspace -LauncherPath $app.GetAttribute('Executable') -AppId $AppId
+            if (-not $psf) { throw "No PSF config.json found for Application '$AppId'; run Add-MsixPsfV2 first." }
+            if (-not $psf.Entry.PSObject.Properties['startScript'] -or -not $psf.Entry.startScript.scriptPath) {
+                throw "Application '$AppId' has no PSF start script, and PSF does not start an app whose startScript names no script. Add the start script first (Add-MsixStandardScript, or Add-MsixPsfV2 -AppOptions)."
+            }
 
             # Copy splash next to config.json
             $imageLeaf = (Get-Item -LiteralPath $ImagePath).Name
-            Copy-Item -LiteralPath $ImagePath -Destination $cfgDir -Force
+            Copy-Item -LiteralPath $ImagePath -Destination ([IO.Path]::GetDirectoryName($psf.Path)) -Force
 
-            # Patch config.json
-            $cfg = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            foreach ($app in @($cfg.applications)) {
-                if ($app.id -ne $AppId) { continue }
-                if (-not $app.startScript) {
-                    $app | Add-Member -NotePropertyName startScript -NotePropertyValue ([pscustomobject]@{}) -Force
-                }
-                $app.startScript | Add-Member -NotePropertyName splashImage -NotePropertyValue $imageLeaf -Force
-            }
+            $psf.Entry.startScript | Add-Member -NotePropertyName splashImage -NotePropertyValue $imageLeaf -Force
             # No BOM: PSF config.json is parsed by the PSF runtime (issue #146).
-            _MsixWriteUtf8 -Path $cfgPath -Text ($cfg | ConvertTo-Json -Depth 15)
+            _MsixWriteUtf8 -Path $psf.Path -Text ($psf.Config | ConvertTo-Json -Depth 15)
             @{ SplashImage = $imageLeaf; AppId = $AppId }
-        }.GetNewClosure()
+        }
 }
 #endregion
 #region Version bump --------------------------------------------------------
@@ -1310,17 +1288,17 @@ function Update-MsixPackageVersion {
         the call in this scenario.
         .EXAMPLE
         # Bump the package version (e.g. for a re-release)
-        Update-MsixPackageVersion -PackagePath app.msix -Version 2.1.0.0 -SkipSigning
+        Update-MsixPackageVersion -PackagePath app.msix -NewVersion 2.1.0.0 -SkipSigning
 
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
         Justification = 'ShouldProcess is invoked inside _MsixMutatePackage; PSSA cannot trace it through the scriptblock dispatch (issue #40).')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Component',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'KeepLastZero',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'NewVersion',
-        Justification = 'Captured by the -Mutator scriptblock via GetNewClosure().')]
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
@@ -1366,7 +1344,7 @@ function Update-MsixPackageVersion {
             Write-MsixLog -Level Info -Message "Version: $current -> $next"
             Save-MsixManifest -Manifest $manifest -Path "$workspace\AppxManifest.xml"
             @{ PreviousVersion = $current.ToString(4); NewVersion = $next.ToString(4) }
-        }.GetNewClosure()
+        }
 
     if ($result) { return $result.NewVersion }
 }

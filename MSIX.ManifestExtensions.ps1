@@ -106,7 +106,7 @@ function _MsixMutateManifest {
             Write-MsixLog -Level Info -Message "Debug manifest saved to: $SaveManifestTo"
         }
     } catch {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
         throw
     }
 
@@ -132,7 +132,7 @@ function _MsixMutateManifest {
         }
 
         if (-not $SkipSigning) {
-            Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+            _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
         }
         $signSucceeded = $true
 
@@ -151,8 +151,8 @@ function _MsixMutateManifest {
         }
         throw
     } finally {
-        if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $scratch
+        _MsixRemoveScratch -Path $workspace
     }
 }
 
@@ -412,21 +412,7 @@ function Set-MsixFileSystemWriteVirtualization {
         }
 
         # ── unvirtualizedResources capability (required by the schema) ─────
-        $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-        $capsNode  = $M.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-            $null     = $M.Package.AppendChild($capsNode)
-        }
-        $alreadyCap = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.Name -eq 'unvirtualizedResources'
-        }
-        if (-not $alreadyCap) {
-            $cap = $M.CreateElement('rescap:Capability', $rescapUri)
-            $cap.SetAttribute('Name', 'unvirtualizedResources')
-            $null = $capsNode.AppendChild($cap)
-            Write-MsixLog -Level Info -Message "Capability added: unvirtualizedResources"
-        }
+        $null = _MsixAddManifestCapability -Manifest $M -Name 'unvirtualizedResources'
     }
 }
 
@@ -559,21 +545,7 @@ function Set-MsixRegistryWriteVirtualization {
         }
 
         # ── unvirtualizedResources capability (required by the schema) ─────
-        $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-        $capsNode  = $M.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-            $null     = $M.Package.AppendChild($capsNode)
-        }
-        $alreadyCap = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.Name -eq 'unvirtualizedResources'
-        }
-        if (-not $alreadyCap) {
-            $cap = $M.CreateElement('rescap:Capability', $rescapUri)
-            $cap.SetAttribute('Name', 'unvirtualizedResources')
-            $null = $capsNode.AppendChild($cap)
-            Write-MsixLog -Level Info -Message "Capability added: unvirtualizedResources"
-        }
+        $null = _MsixAddManifestCapability -Manifest $M -Name 'unvirtualizedResources'
     }
 }
 
@@ -888,21 +860,7 @@ function Add-MsixFirewallRule {
             $null = $pkgExt.AppendChild($ext)
         }
 
-        $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-        $capsNode  = $M.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-            $null = $M.Package.AppendChild($capsNode)
-        }
-        $hasFullTrust = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.GetAttribute('Name') -eq 'runFullTrust'
-        }
-        if (-not $hasFullTrust) {
-            $cap = $M.CreateElement('rescap:Capability', $rescapUri)
-            $cap.SetAttribute('Name', 'runFullTrust')
-            $null = $capsNode.AppendChild($cap)
-            Write-MsixLog -Level Info -Message 'Capability added: runFullTrust'
-        }
+        $null = _MsixAddManifestCapability -Manifest $M -Name 'runFullTrust'
 
         # Idempotent rule add
         $rule = $M.CreateElement('desktop2:Rule', $d2)
@@ -1699,6 +1657,25 @@ function Add-MsixShellVerbExtension {
 }
 
 
+function _MsixGetComThreadingModel {
+    # The manifest's name for a registry ThreadingModel value. The manifest has
+    # names of its own, and MakeAppx rejects the registry's 'Apartment' and
+    # 'Free' as soon as MaxVersionTested is recent enough for the com4 schema.
+    [OutputType([string])]
+    param([string]$Value)
+    switch ($Value) {
+        ''          { return 'STA' }
+        'Apartment' { return 'STA' }
+        'Free'      { return 'MTA' }
+        'STA'       { return 'STA' }
+        'MTA'       { return 'MTA' }
+        'MainSTA'   { return 'MainSTA' }
+        'Both'      { return 'Both' }
+        'Neutral'   { return 'Neutral' }
+    }
+    throw "Unknown ThreadingModel '$Value'. Use Apartment, Free, Both, Neutral, STA, MTA or MainSTA."
+}
+
 function Add-MsixComServerExtension {
     <#
     .SYNOPSIS
@@ -1709,6 +1686,13 @@ function Add-MsixComServerExtension {
         Adds com:InProcessServer entries for each CLSID supplied inside the
         Application's <Extensions> node. The DLL must exist in the package as a
         VFS-relative path. Idempotent — already-declared CLSIDs are silently skipped.
+
+        The manifest schema accepts only a .dll here, so a server in another
+        kind of file (.ocx, .ax) cannot be declared this way.
+
+        Windows knows these entries from build 20348 on (Windows Server 2022,
+        Windows 11) and ignores them in a package made for an older version.
+        MaxVersionTested is raised automatically.
 
         Use this for COM servers that need to be activated by code OUTSIDE the
         package. COM servers self-activated by the app's own processes work via
@@ -1722,7 +1706,8 @@ function Add-MsixComServerExtension {
         Array of hashtables, each with:
           Clsid          '{XXXXXXXX-...}' (required)
           VfsDllPath     package-relative path, e.g. 'VFS\ProgramFilesX64\...' (required)
-          ThreadingModel 'Apartment' | 'Free' | 'Both' | 'Neutral' (default: 'Apartment')
+          ThreadingModel the registry's 'Apartment' (default) | 'Free' | 'Both' |
+                         'Neutral', or the manifest's 'STA' | 'MTA' | 'MainSTA'
 
     .EXAMPLE
         Add-MsixComServerExtension -PackagePath app.msix `
@@ -1752,6 +1737,10 @@ function Add-MsixComServerExtension {
                 if (-not $srv.VfsDllPath) {
                     throw "Each -Servers entry must include a 'VfsDllPath' key."
                 }
+                if ($srv.VfsDllPath -notmatch '\.dll$') {
+                    throw "Invalid VfsDllPath '$($srv.VfsDllPath)': the manifest schema accepts only a .dll as an in-process server."
+                }
+                $null = _MsixGetComThreadingModel -Value $srv.ThreadingModel
             }
             $true
         })]
@@ -1804,22 +1793,21 @@ function Add-MsixComServerExtension {
             # Strip braces — manifest schema expects bare GUID (ST_GUID), no {}
             $clsid     = $srv.Clsid.Trim().Trim('{', '}')
             $vfsDll    = $srv.VfsDllPath
-            $threading = if ($srv.ThreadingModel) { $srv.ThreadingModel } else { 'Apartment' }
+            $threading = _MsixGetComThreadingModel -Value $srv.ThreadingModel
 
             # Idempotency — skip if CLSID already declared anywhere in the manifest
-            if ($M.SelectSingleNode("//*[local-name()='Class' and @Id='$clsid']")) {
+            if (@($M.SelectNodes("//*[local-name()='Class']/@Id") | Where-Object { $_.Value.Trim('{', '}') -eq $clsid }).Count -or
+                @($comServer.SelectNodes("*/*[local-name()='Class']/@Id") | Where-Object { $_.Value -eq $clsid }).Count) {
                 Write-MsixLog -Level Info -Message "COM class $clsid already declared; skipping."
                 continue
             }
 
             $ips   = $M.CreateElement('com4:InProcessServer', $comUri)
-            $path  = $M.CreateElement('com4:Path', $comUri)
-            $path.InnerText = $vfsDll
+            $ips.SetAttribute('Path', $vfsDll.Replace('/', '\'))
             $class = $M.CreateElement('com4:Class', $comUri)
             $class.SetAttribute('Id', $clsid)             # ST_GUID — no braces
             $class.SetAttribute('ThreadingModel', $threading)
 
-            $null = $ips.AppendChild($path)
             $null = $ips.AppendChild($class)
             $null = $comServer.AppendChild($ips)
             Write-MsixLog -Level Info -Message "COM InProcessServer declared: $clsid → $vfsDll"
@@ -1830,24 +1818,12 @@ function Add-MsixComServerExtension {
             $null = $comExt.AppendChild($comServer)
             $null = $appExt.AppendChild($comExt)
 
-            # Auto-inject runFullTrust (required for COM servers exposed to
-            # callers outside the package). Mirrors Add-MsixFirewallRule's
-            # canonical pattern: idempotent — skip if already present.
-            $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-            $capsNode  = $M.Package.Capabilities
-            if (-not $capsNode) {
-                $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-                $null = $M.Package.AppendChild($capsNode)
-            }
-            $hasFullTrust = $capsNode.ChildNodes | Where-Object {
-                $_.LocalName -eq 'Capability' -and $_.GetAttribute('Name') -eq 'runFullTrust'
-            }
-            if (-not $hasFullTrust) {
-                $cap = $M.CreateElement('rescap:Capability', $rescapUri)
-                $cap.SetAttribute('Name', 'runFullTrust')
-                $null = $capsNode.AppendChild($cap)
-                Write-MsixLog -Level Info -Message 'Capability added: runFullTrust'
-            }
+            # Below this build Windows and MakeAppx do not know com4: the
+            # package installs, but the class is not registered.
+            Set-MsixManifestMaxVersionTested -Manifest $M -MinBuild 20348
+
+            # Required for COM servers exposed to callers outside the package.
+            $null = _MsixAddManifestCapability -Manifest $M -Name 'runFullTrust'
         } else {
             Write-MsixLog -Level Info -Message 'No new COM servers to declare (all already present).'
         }
@@ -1964,24 +1940,9 @@ function _MsixAddServiceToManifest {
     $null = $appExt.AppendChild($ext)
 
     # Required restricted capabilities.
-    $capsNode = $M.Package.Capabilities
-    if (-not $capsNode) {
-        $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-        $null     = $M.Package.AppendChild($capsNode)
-    }
-    $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
     $needed = @('packagedServices')
     if ($StartAccount -eq 'localSystem') { $needed += 'localSystemServices' }
-    foreach ($cap in $needed) {
-        $exists = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.GetAttribute('Name') -eq $cap }
-        if (-not $exists) {
-            $node = $M.CreateElement('rescap:Capability', $rescapUri)
-            $node.SetAttribute('Name', $cap)
-            $null = $capsNode.AppendChild($node)
-            Write-MsixLog -Level Info -Message "Capability added: $cap"
-        }
-    }
+    foreach ($cap in $needed) { $null = _MsixAddManifestCapability -Manifest $M -Name $cap }
     Write-MsixLog -Level Info -Message "Packaged service '$Name' declared (StartupType=$StartupType, StartAccount=$StartAccount)."
 }
 
@@ -2872,20 +2833,7 @@ function Set-MsixMutablePackageDirectory {
             Write-MsixLog -Level Info -Message "MutablePackageDirectory '$Directory' declared (projects to %ProgramFiles%\ModifiableWindowsApps\$Directory)."
         }
 
-        $capsNode = $M.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-            $null     = $M.Package.AppendChild($capsNode)
-        }
-        $exists = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.GetAttribute('Name') -eq 'modifiableApp' }
-        if (-not $exists) {
-            $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-            $node = $M.CreateElement('rescap:Capability', $rescapUri)
-            $node.SetAttribute('Name', 'modifiableApp')
-            $null = $capsNode.AppendChild($node)
-            Write-MsixLog -Level Info -Message 'Capability added: modifiableApp'
-        }
+        $null = _MsixAddManifestCapability -Manifest $M -Name 'modifiableApp'
     }
 }
 
@@ -3454,20 +3402,7 @@ function Add-MsixFullTrustProcess {
         $null = $appExt.AppendChild($ext)
 
         # FullTrustProcessLauncher requires runFullTrust.
-        $capsNode = $M.Package.Capabilities
-        if (-not $capsNode) {
-            $capsNode = $M.CreateElement('Capabilities', $M.Package.NamespaceURI)
-            $null     = $M.Package.AppendChild($capsNode)
-        }
-        $has = $capsNode.ChildNodes | Where-Object {
-            $_.LocalName -eq 'Capability' -and $_.GetAttribute('Name') -eq 'runFullTrust' }
-        if (-not $has) {
-            $rescapUri = Get-MsixManifestNamespaceUri -Prefix 'rescap'
-            $cap = $M.CreateElement('rescap:Capability', $rescapUri)
-            $cap.SetAttribute('Name', 'runFullTrust')
-            $null = $capsNode.AppendChild($cap)
-            Write-MsixLog -Level Info -Message 'Capability added: runFullTrust (required by FullTrustProcessLauncher).'
-        }
+        $null = _MsixAddManifestCapability -Manifest $M -Name 'runFullTrust'
         Write-MsixLog -Level Info -Message "fullTrustProcess declared (Executable=$Executable)."
     }
 }

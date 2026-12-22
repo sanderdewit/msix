@@ -153,6 +153,18 @@ Describe 'Install-MsixPsfBinary -Version and unsigned releases' -Tag 'PsfBinarie
         Should -Invoke -ModuleName MSIX _MsixGitHubLatest -Times 0
     }
 
+    It 'takes the release build when the debug build is an asset of its own' {
+        # v2026.05.01 and the releases of 2025 up to August. The first asset, the
+        # debug build, was installed: its fixups load only next to Visual Studio.
+        Mock -ModuleName MSIX _MsixVerifyAuthenticodeFolder {}
+        Mock -ModuleName MSIX _MsixGitHubRelease {
+            [pscustomobject]@{ tag_name = $Tag; assets = @(
+                [pscustomobject]@{ name = 'DebugPsf.zip';   browser_download_url = 'https://example/DebugPsf.zip' }
+                [pscustomobject]@{ name = 'ReleasePsf.zip'; browser_download_url = 'https://example/ReleasePsf.zip' }) }
+        }
+        (Install-MsixPsfBinary -Destination $script:Dest -Version 'v2026.05.01').Source | Should -Be 'https://example/ReleasePsf.zip'
+    }
+
     It 'rejects an unsigned release, installs nothing, and offers the last verified release' {
         $knownGood = InModuleScope MSIX { $script:PsfKnownGoodVersion }
         $err = $null

@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.6'
+    ModuleVersion     = '0.75.7'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,53 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.7 (bug fixes from a review of the whole module)
+
+FIXED: signing without -Pfx. Every cmdlet that changes a package failed after
+the repack ("Cannot bind argument to parameter 'Pfx'"). It signs with the
+certificate of the package's publisher from the certificate store now, also when
+the store holds others.
+
+FIXED: Add-MsixCapability and Update-MsixPackageVersion on Windows PowerShell
+5.1, capabilities next to a DeviceCapability, manifests without
+IgnorableNamespaces, and -WhatIf runs that left the unpacked package in TEMP.
+
+FIXED: Package Support Framework.
+- Every application of a package gets PSF, not only the first one, and the
+  program decides between the 32-bit and 64-bit files, not its path.
+- The settings of EnvVarFixup, DynamicLibraryFixup and RegLegacyFixups were
+  written in a form PSF does not read, and PSF then loaded no fixup at all. Run
+  Add-MsixPsfV2 -Fixups @() once on a package made by an older version.
+- A second Add-MsixPsfV2 merges -AppOptions, -WorkingDirectory and new settings
+  instead of ignoring them, and no longer makes the launcher start itself.
+- Remove-MsixPsf and Add-MsixSplashScreen use the launcher's config.json, not
+  one of the app itself.
+- Install-MsixPsfBinary no longer picks PSF's debug build.
+
+FIXED: Add-MsixComServerExtension wrote an entry that Windows does not know. The
+class is registered now. It needs MaxVersionTested 20348, which is set for you.
+
+FIXED: AutoFix and its reports.
+- Invoke-MsixAutoFixLoop hung as soon as there was something to fix.
+- -DeduplicateBundledRuntime deleted the files of a self-contained app.
+- A leftover uninstaller turned off write virtualization.
+- Two nested packages were not merged, COM servers in captured packages were not
+  found, and the report kept one suggested fix of each kind.
+- Compare-MsixTrace -ProcessName hid every failure in a text trace.
+- Invoke-MsixProcMonCapture recorded cmd.exe instead of the app, and
+  Get-MsixProcMonFailure could not read the capture.
+
+FIXED: Import-MsixSparseShellExtension kept names such as My%20File.dll, and left
+out a shell extension that is declared inside an application (Notepad++).
+
+FIXED: Invoke-MsixBundleOperation gave the bundle a version made from today's
+date. It keeps its version now, or takes -BundleVersion.
+
+CHANGED: remediation plans run and can be imported again. A playbook could start
+any program. Playbooks and plans are read as data now, hold only the module's
+package-changing cmdlets, and are checked before the first step runs. Export a
+plan with step arguments again if an older version made it.
+
 ## v0.75.6 (VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports)
 
 FIXED: redistributable DLLs that packages import were not on the known list, so

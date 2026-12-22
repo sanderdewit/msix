@@ -296,11 +296,13 @@ function Invoke-MsixAutoFixFromAnalysis {
           ManifestFix:ShellHandlerExtension    -> Add-MsixShellHandlerExtension
           ManifestFix:PackageCertificate       -> Add-MsixPackageCertificate (opt-in via -DeclarePackageCertificates)
           BundledRuntime                       -> strip + Add-MsixRuntimeDependency (opt-in via -DeduplicateBundledRuntime + framework identity)
-          ManifestFix:FileSystemWriteVirt..    -> Set-MsixFileSystemWriteVirtualization
-          ManifestFix:RegistryWriteVirt..      -> Set-MsixRegistryWriteVirtualization
+          ManifestFix:InstalledLocationVirt..  -> Set-MsixInstalledLocationVirtualization
+          PluginDirectory                      -> Set-MsixInstalledLocationVirtualization (PSF with -LegacyPluginFix)
           ManifestFix:StartupTask              -> Add-MsixStartupTask  (needs -StartupTaskAppId / -StartupTaskName)
           ManifestFix:LoaderSearchPathOverride -> Add-MsixLoaderSearchPathOverride (needs -LoaderPaths)
-          FileRedirectionFixup                 -> Add-MsixPsfV2 with the SuggestedFixups already in the report
+          FileRedirectionFixup                 -> Set-MsixInstalledLocationVirtualization when the write was denied in the
+                                                  package's own folder, otherwise Add-MsixPsfV2 with the SuggestedFixups
+          RegLegacyFixups                      -> Add-MsixPsfV2 with the SuggestedFixups already in the report
 
         Categories that always need extra inputs (VcRuntime, StartupTask,
         LoaderSearchPathOverride) are skipped with a warning unless the
@@ -326,8 +328,10 @@ function Invoke-MsixAutoFixFromAnalysis {
 
     .PARAMETER PreferManifestOverPsf
         When both a PSF and a manifest fix are suggested for the same symptom,
-        pick the manifest one (modern Windows builds only).
-        Default: $true.
+        pick the manifest one. Default: $true.
+        Pass $false when the package must also work on Windows 10 before 2004
+        (build 19041): the app then writes in its own folder through PSF
+        FileRedirection instead of uap10:InstalledLocationVirtualization.
 
     .PARAMETER DeclarePackageCertificates
         Opt in to declaring bundled-but-undeclared .cer/.crt files via the
@@ -396,11 +400,10 @@ function Invoke-MsixAutoFixFromAnalysis {
         AppData seeding via PSADT scripts).
 
     .PARAMETER LegacyPluginFix
-        Apply plugin-directory write-passthrough via PSF FileRedirection
-        instead of the modern desktop6:FileSystemWriteVirtualization +
-        ExcludedDirectory route. Default behaviour targets Win10 19041+
-        which covers everything from Win10 2004 onward; pass this switch
-        when the target fleet still has earlier builds.
+        Let the app write in its plugin folders through PSF FileRedirection
+        instead of uap10:InstalledLocationVirtualization, for devices with
+        Windows 10 before 2004 (build 19041). The app can then save and read
+        files there, but a DLL that it saves there does not load.
 
     .PARAMETER AddAppIsolation
         Opt into adding AppContainer / Win32 App Isolation after compatible
@@ -525,7 +528,7 @@ function Invoke-MsixAutoFixFromAnalysis {
     # package that already carries PSF is not affected. Checked once, and only
     # when a PSF stage is possible.
     $chromiumPsfTarget = $null
-    if ($byCat.ContainsKey('PluginDirectory') -or $byCat.ContainsKey('BundledRuntime') -or
+    if ($byCat.ContainsKey('PluginDirectory') -or $byCat.ContainsKey('BundledRuntime') -or -not $PreferManifestOverPsf -or
         ($Report.SuggestedFixups -and @($Report.SuggestedFixups).Count -gt 0)) {
         $chromiumPsfTarget = _MsixGetChromiumPsfTarget -PackagePath $PackagePath
     }
@@ -557,24 +560,32 @@ function Invoke-MsixAutoFixFromAnalysis {
         })
     }
 
-    # Stage 2 — manifest-only virtualization (preferred over PSF when matching)
-    $hasFsManifestFix  = $byCat.ContainsKey('ManifestFix:FileSystemWriteVirtualization')
-    $hasRegManifestFix = $byCat.ContainsKey('ManifestFix:RegistryWriteVirtualization')
-    $hasStartupFix     = $byCat.ContainsKey('ManifestFix:StartupTask')
-    $hasLoaderFix      = $byCat.ContainsKey('ManifestFix:LoaderSearchPathOverride')
+    $hasStartupFix = $byCat.ContainsKey('ManifestFix:StartupTask')
+    $hasLoaderFix  = $byCat.ContainsKey('ManifestFix:LoaderSearchPathOverride')
 
-    if ($hasFsManifestFix -and $PreferManifestOverPsf) {
-        $plan.Add([pscustomobject]@{
-            Stage  = 'FileSystemWriteVirtualization'
-            Reason = 'Package writes to install dir; manifest fix is simpler than PSF'
-            Action = { Set-MsixFileSystemWriteVirtualization -PackagePath $current -SkipSigning }
-        })
+    # Stage 2 — let the app write in its own folder, with one manifest setting
+    # for every reason to do so. PSF does it for older Windows builds: see
+    # stages 2.5 and 4.
+    $pluginDirs = @()
+    if ($byCat.ContainsKey('PluginDirectory') -and -not $IgnorePluginDirectories) {
+        $pluginDirs = @($Report.Findings | Where-Object Category -eq 'PluginDirectory' |
+            ForEach-Object { $_.Evidence } | Where-Object { $_ } | Sort-Object -Unique)
     }
-    if ($hasRegManifestFix -and $PreferManifestOverPsf) {
+    $pluginsByPsf = $LegacyPluginFix -or -not $PreferManifestOverPsf
+    $writes = @(
+        if ($byCat.ContainsKey('ManifestFix:InstalledLocationVirtualization')) { 'it holds files that look writable' }
+        if (@($Report.SuggestedManifestFixes | Where-Object Cmdlet -eq 'Set-MsixInstalledLocationVirtualization').Count -and
+            @($Report.Findings | Where-Object { $_.Category -eq 'FileRedirectionFixup' -and $null -ne (_MsixGetOwnFolderWrite -Finding $_) }).Count) {
+            'a write there was denied'
+        }
+        if ($pluginDirs.Count -and -not $pluginsByPsf) { "$($pluginDirs.Count) extension folder(s): $($pluginDirs -join ', ')" }
+    )
+    $hasOwnFolderFix = $PreferManifestOverPsf -and $writes.Count -gt 0
+    if ($hasOwnFolderFix) {
         $plan.Add([pscustomobject]@{
-            Stage  = 'RegistryWriteVirtualization'
-            Reason = 'Package writes to HKLM; manifest fix is simpler than RegLegacy Hklm2Hkcu'
-            Action = { Set-MsixRegistryWriteVirtualization -PackagePath $current -SkipSigning }
+            Stage  = 'InstalledLocationVirtualization'
+            Reason = "Let the app write in its own folder ($($writes -join '; '))"
+            Action = { Set-MsixInstalledLocationVirtualization -PackagePath $current -SkipSigning }
         })
     }
 
@@ -741,84 +752,28 @@ function Invoke-MsixAutoFixFromAnalysis {
             Write-MsixLog -Level Info -Message 'Bundled runtime(s) detected. To deduplicate automatically, pass -DeduplicateBundledRuntime with -RuntimeFrameworkName/-RuntimeFrameworkMinVersion/-RuntimeFrameworkPublisher (build the framework first with New-MsixFrameworkPackage).'
         }
     }
-    # Stage 2.5 — plugin/theme/extension directories.
-    # Modern path: enable desktop6:FileSystemWriteVirtualization + add each
-    # plugin dir to <virtualization:ExcludedDirectories> so writes there
-    # pass through to the host filesystem and survive across sessions.
-    # Legacy path: PSF FileRedirection mapping the dir to per-user AppData.
-    if ($byCat.ContainsKey('PluginDirectory') -and -not $IgnorePluginDirectories -and -not $AddAppIsolation) {
-        $pluginFindings = @($Report.Findings | Where-Object Category -eq 'PluginDirectory')
-        $pluginDirs = @($pluginFindings | ForEach-Object { $_.Evidence } | Where-Object { $_ } | Sort-Object -Unique)
-        if ($pluginDirs) {
+    # Stage 2.5 — plugin/theme/extension directories on older Windows builds:
+    # PSF FileRedirection per folder instead of stage 2.
+    if ($pluginDirs.Count -and $pluginsByPsf) {
+        if ($AddAppIsolation) {
+            Write-MsixLog -Level Info -Message 'Skipping PluginDirectory autofix because app isolation was requested; PSF FileRedirection is incompatible with AppContainer isolation.'
+        } elseif ($chromiumPsfTarget) {
+            Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'PluginDirectory' -Target $chromiumPsfTarget)
+        } else {
             $capturedPluginDirs = $pluginDirs
-            if ($chromiumPsfTarget) {
-                # No PSF for a Chromium-based target. The finding is a false
-                # positive there anyway: Chrome never writes to its
-                # Application\<version>\Extensions or Locales folders. Only the
-                # manifest-only half (write virtualization) stays.
-                Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'PluginDirectory' -Target $chromiumPsfTarget)
-                if (-not $LegacyPluginFix) {
-                    $plan.Add([pscustomobject]@{
-                        Stage  = 'PluginDirectory'
-                        Reason = "Disable write-virtualization for $($capturedPluginDirs.Count) install-dir extension folder(s), manifest only: no PSF for the Chromium-based '$($chromiumPsfTarget.AppId)'"
-                        Action = {
-                            Set-MsixFileSystemWriteVirtualization -PackagePath $current `
-                                -ExcludedDirectories @('$(KnownFolder:LocalAppData)', '$(KnownFolder:RoamingAppData)') `
-                                -SkipSigning
-                        }
+            $plan.Add([pscustomobject]@{
+                Stage  = 'PluginDirectory'
+                Reason = "PSF FileRedirection for $($capturedPluginDirs.Count) extension folder(s): $($capturedPluginDirs -join ', ')"
+                Action = {
+                    $fixups = @(foreach ($d in $capturedPluginDirs) {
+                        # Normalise '\' to '/' for the PSF base path; '.*' covers
+                        # everything underneath since plugin payloads vary.
+                        New-MsixPsfFileRedirectionConfig -Base ($d -replace '\\','/') -Patterns '.*'
                     })
+                    Add-MsixPsfV2 -PackagePath $current -Fixups $fixups -SkipSigning
                 }
-            } elseif ($LegacyPluginFix) {
-                # Wide-compat: PSF FileRedirection per plugin folder.
-                $plan.Add([pscustomobject]@{
-                    Stage  = 'PluginDirectory'
-                    Reason = "PSF FileRedirection passthrough for $($capturedPluginDirs.Count) extension folder(s): $($capturedPluginDirs -join ', ')"
-                    Action = {
-                        $fixups = @(foreach ($d in $capturedPluginDirs) {
-                            # Normalise '\' to '/' for the PSF base path; '.*' covers
-                            # everything underneath since plugin payloads vary.
-                            New-MsixPsfFileRedirectionConfig -Base ($d -replace '\\','/') -Patterns '.*'
-                        })
-                        Add-MsixPsfV2 -PackagePath $current -Fixups $fixups -SkipSigning
-                    }
-                })
-            } else {
-                # Modern path (Win10 19041+): disable write-virtualization so
-                # writes reach the real filesystem.
-                #
-                # IMPORTANT (issue #81): plugin folders detected here live UNDER
-                # the install location (VFS\ProgramFilesX64\App\...). The
-                # virtualization:ExcludedDirectory element CANNOT express an
-                # install-relative path — its schema only accepts
-                # $(KnownFolder:Name)[\subpath] tokens — so passing these paths
-                # made MakeAppx fail schema validation. Install-directory
-                # passthrough is what PSF FileRedirectionFixup is for, so route
-                # the plugin folders through PSF here too; the
-                # Set-MsixFileSystemWriteVirtualization call only carries the
-                # valid KnownFolder defaults.
-                $plan.Add([pscustomobject]@{
-                    Stage  = 'PluginDirectory'
-                    Reason = "Disable write-virtualization + PSF FileRedirection passthrough for $($capturedPluginDirs.Count) install-dir extension folder(s): $($capturedPluginDirs -join ', ')"
-                    Action = {
-                        # 1) Disable virtualization with only valid KnownFolder
-                        #    exclusions (LocalAppData + RoamingAppData defaults).
-                        Set-MsixFileSystemWriteVirtualization -PackagePath $current `
-                            -ExcludedDirectories @('$(KnownFolder:LocalAppData)', '$(KnownFolder:RoamingAppData)') `
-                            -SkipSigning
-                        # 2) Redirect the install-dir plugin folders via PSF so
-                        #    their writes survive (ExcludedDirectory can't target
-                        #    install-relative paths).
-                        $fixups = @(foreach ($d in $capturedPluginDirs) {
-                            New-MsixPsfFileRedirectionConfig -Base ($d -replace '\\','/') -Patterns '.*'
-                        })
-                        Add-MsixPsfV2 -PackagePath $current -Fixups $fixups -SkipSigning
-                    }
-                })
-            }
+            })
         }
-    }
-    elseif ($byCat.ContainsKey('PluginDirectory') -and $AddAppIsolation) {
-        Write-MsixLog -Level Info -Message 'Skipping PluginDirectory autofix because app isolation was requested; the current automatic route uses PSF FileRedirection, which is incompatible with AppContainer isolation.'
     }
     if ($hasStartupFix) {
         if ($StartupTaskAppId -and $StartupTaskName) {
@@ -1172,28 +1127,28 @@ function Invoke-MsixAutoFixFromAnalysis {
         }
     }
 
-    # Stage 4 — PSF fixups (only those NOT already covered by a manifest fix)
-    if ($Report.SuggestedFixups -and $Report.SuggestedFixups.Count -gt 0 -and -not $AddAppIsolation) {
-        $skipPsfFs  = $hasFsManifestFix  -and $PreferManifestOverPsf
-        $skipPsfReg = $hasRegManifestFix -and $PreferManifestOverPsf
-        $kept = @($Report.SuggestedFixups | Where-Object {
-            -not (
-                ($skipPsfFs  -and $_.dll -in 'FileRedirectionFixup.dll','MFRFixup.dll') -or
-                ($skipPsfReg -and $_.dll -eq 'RegLegacyFixups.dll')
-            )
-        })
-        if ($kept.Count -gt 0 -and $chromiumPsfTarget) {
+    # Stage 4 — PSF fixups (only those NOT already covered by stage 2)
+    $kept = @($Report.SuggestedFixups | Where-Object {
+        $_ -and -not ($hasOwnFolderFix -and $_.dll -in 'FileRedirectionFixup.dll', 'MFRFixup.dll')
+    })
+    if (-not $PreferManifestOverPsf) {
+        # The report suggests no PSF for files that only look writable.
+        $kept += @($Report.Findings | Where-Object Category -eq 'ManifestFix:InstalledLocationVirtualization' |
+            ForEach-Object { _MsixGetOwnFolderWrite -Finding $_ } | Sort-Object -Unique |
+            ForEach-Object { New-MsixPsfFileRedirectionConfig -Base $_ -Patterns '.*' })
+    }
+    if ($kept.Count -gt 0) {
+        if ($AddAppIsolation) {
+            Write-MsixLog -Level Info -Message 'Skipping PSF fixup injection because app isolation was requested; PSF cannot run inside the isolated AppContainer target.'
+        } elseif ($chromiumPsfTarget) {
             Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'InjectPsf' -Target $chromiumPsfTarget)
-        } elseif ($kept.Count -gt 0) {
+        } else {
             $plan.Add([pscustomobject]@{
                 Stage  = 'InjectPsf'
                 Reason = "Apply $($kept.Count) PSF fixup(s) from analysis"
                 Action = { Add-MsixPsfV2 -PackagePath $current -Fixups $kept -SkipSigning }
             })
         }
-    }
-    elseif ($Report.SuggestedFixups -and $Report.SuggestedFixups.Count -gt 0 -and $AddAppIsolation) {
-        Write-MsixLog -Level Info -Message 'Skipping PSF fixup injection because app isolation was requested; PSF cannot run inside the isolated AppContainer target.'
     }
 
     if (-not $plan -or -not $plan.Count) {

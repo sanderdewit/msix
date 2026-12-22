@@ -19,7 +19,7 @@ access masks on keys the OS would otherwise mark write-only-via-redirect.
 | `ModifyKeyAccess`   | Asks Windows for less access than the app does (default) |
 | `FakeDelete`        | Reports success when the app may not delete a key        |
 | `DeletionMarker`    | Lets the app see a key as deleted                        |
-| `Hklm2Hkcu`         | Redirects every write to HKLM to HKCU; PSF has no patterns for this one |
+| `Hklm2Hkcu`         | Sends every key that the app creates under HKLM to HKCU; PSF has no patterns for this one |
 
 `-Access` goes with `ModifyKeyAccess`:
 
@@ -72,5 +72,11 @@ Generated:
 - Module versions before 0.75.7 wrote these settings in another form, and PSF
   then did not load the fixup. Run `Add-MsixPsfV2 -Fixups @()` once on such a
   package to correct it.
-- HKLM writes are still redirected to the per-package private hive even with
-  this fixup. For genuine per-machine state, ship a separate config script.
+- HKLM stays read-only: `ModifyKeyAccess` lets the app open its keys, and a write
+  to a key that the package holds still fails with access denied, also for an
+  administrator. No manifest setting changes that;
+  `Set-MsixRegistryWriteVirtualization` is about HKCU. With `-Type Hklm2Hkcu` a key
+  that the app creates (`RegCreateKeyEx`) goes to HKCU. It starts empty, also when
+  the package holds that key with values. A key that the app only opens for
+  writing (`RegOpenKeyEx`) stays denied. For genuine per-machine state, ship a
+  separate config script.

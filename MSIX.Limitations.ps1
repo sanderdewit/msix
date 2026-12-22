@@ -27,7 +27,7 @@ $script:MsixLimitations = @(
         Source      = 'msft-docs'
         Severity    = 'medium'
         Description = 'The package install location under C:\Program Files\WindowsApps is mounted read-only. Apps that write log/config files alongside their executable will fail.'
-        Workaround  = 'Preferred (Win11 25H2+): Set-MsixFileSystemWriteVirtualization. Alternative: Use PSF FileRedirectionFixup or MFRFixup, or change the app to write to %LocalAppData%.'
+        Workaround  = 'Preferred (Windows 10 2004 and later): Set-MsixInstalledLocationVirtualization. For older builds, and for writes to C:\Program Files\<app> or C:\ProgramData: PSF FileRedirectionFixup or MFRFixup. Or change the app to write to %LocalAppData%.'
     },
     @{
         Id          = 'cwd-system32'
@@ -39,11 +39,11 @@ $script:MsixLimitations = @(
     },
     @{
         Id          = 'hklm-redirected'
-        Title       = 'HKLM writes are redirected to a private hive'
+        Title       = 'HKLM keys of the package are read-only'
         Source      = 'msft-docs'
         Severity    = 'medium'
-        Description = 'Writes to HKLM are diverted to an isolated binary file per package. Other apps cannot see them. Reads merge through the virtual registry.'
-        Workaround  = 'For genuine per-machine state, ship a separate config script. Otherwise, RegLegacyFixups can grant write access to specific keys.'
+        Description = 'The app sees the HKLM keys of the package merged with those of the PC. Writing to a key that the package ships is denied, for an administrator too. Any other key is written on the PC itself, which only an administrator may do.'
+        Workaround  = 'No manifest setting changes this. PSF RegLegacyFixups lets the app open keys with the rights it has (New-MsixPsfRegLegacyConfig -Access Full2MaxAllowed), or sends the keys that it creates to HKCU (-Type Hklm2Hkcu). For genuine per-machine state, ship a separate config script.'
     },
     @{
         Id          = 'appdata-private'
@@ -51,7 +51,7 @@ $script:MsixLimitations = @(
         Source      = 'msft-docs'
         Severity    = 'medium'
         Description = '%AppData% is redirected to %LocalAppData%\Packages\<PFN>\LocalCache\Roaming. Two apps cannot share data via AppData unless they ship in the same package.'
-        Workaround  = 'Use a known shared location (Documents, ProgramData with explicit ACL) for cross-app data.'
+        Workaround  = 'Use a known shared location (Documents, ProgramData with explicit ACL) for cross-app data, or let the app use the real AppData of the user (Set-MsixFileSystemWriteVirtualization).'
     },
     @{
         Id          = 'inproc-shellext'

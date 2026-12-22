@@ -18,7 +18,7 @@ Import-Module C:\temp\msix\MSIX\MSIX.psd1
 4. [Add a legacy IContextMenu shell extension](#4-add-a-legacy-icontextmenu-shell-extension-com--desktop4desktop5)
 5. [Add a modern IExplorerCommand context menu (desktop4)](#5-add-a-modern-iexplorercommand-context-menu-desktop4)
 6. [Add an AppExecutionAlias](#6-add-an-appexecutionalias)
-7. [Enable / configure FileSystem write virtualization](#7-enable--configure-filesystem-write-virtualization)
+7. [Let an app write in its own folder](#7-let-an-app-write-in-its-own-folder)
 8. [Fix Notepad++ plugins that want to write to Program Files](#8-fix-notepad-plugins-that-want-to-write-to-program-files)
 9. [Add a Windows Firewall rule that lives with the package](#9-add-a-windows-firewall-rule-that-lives-with-the-package)
 10. [Bundle a Visual C++ runtime](#10-bundle-a-visual-c-runtime)
@@ -82,13 +82,14 @@ The cmdlet asserts the cert Subject matches the new Publisher before signing
 
 ## 3. Inject a PSF FileRedirection fixup
 
-Use when the app writes to `C:\Program Files\<App>\` (or another VFS path)
-and MSIX virtualization alone isn't enough. PSF intercepts the Win32 file
-APIs and redirects.
+Use when the app writes to a fixed path such as `C:\Program Files\<App>\`,
+or when the package must also work on Windows 10 before 2004. For an app that
+writes next to its own program, section 7 is simpler. PSF intercepts the Win32
+file APIs and sends the writes to the user's profile.
 
 ```powershell
 $logRedirect = New-MsixPsfFileRedirectionConfig `
-    -Base 'logs' -Patterns '.*\.log$'
+    -Base 'VFS/ProgramFilesX64/App' -Patterns '.*\.log$'
 
 $pw = Read-Host -AsSecureString
 Add-MsixPsfV2 `
@@ -98,9 +99,10 @@ Add-MsixPsfV2 `
     -OutputPath  'C:\drop\App-psf.msix'
 ```
 
-`New-MsixPsfFileRedirectionConfig` produces the right JSON shape for the
-TMurgent PSF fork. For multiple fixups, build them separately and pass an
-array to `-Fixups`.
+`-Base` is a folder in the package, and also stands for the same folder on the
+disk: `VFS/ProgramFilesX64/App` for `C:\Program Files\App`,
+`VFS/Common AppData/App` for `C:\ProgramData\App`. For multiple fixups, build
+them separately and pass an array to `-Fixups`.
 
 ---
 
@@ -174,76 +176,69 @@ After install, `where mytool.exe` resolves to
 
 ---
 
-## 7. Enable / configure FileSystem write virtualization
+## 7. Let an app write in its own folder
 
-The canonical Win32-conversion fix: writes to `C:\Program Files\<App>\`
-get redirected to the per-user package cache.
+Windows denies a packaged app to write next to its own program, under
+`C:\Program Files\WindowsApps`. An app that keeps a log, its settings or its
+plugins there needs this setting (Windows 10 2004 and later):
 
 ```powershell
 $pw = Read-Host -AsSecureString
 
-# Default behaviour: ENABLE virtualization, exclude AppData paths.
-Set-MsixFileSystemWriteVirtualization `
+Set-MsixInstalledLocationVirtualization `
     -PackagePath 'C:\drop\App.msix' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
-    -OutputPath  'C:\drop\App-virt.msix'
+    -OutputPath  'C:\drop\App-writes.msix'
 ```
 
-To disable (writes go to the real filesystem; usually wrong for converted
-Win32 apps unless you've also added the right ACLs):
+Each user gets their own files, in
+`%LOCALAPPDATA%\Packages\<family>\LocalCache\Local\Microsoft\WritablePackageRoot`.
+They survive an update of the package and go away with the package.
+
+The setting has one side effect. What the app writes in `%APPDATA%` goes to the
+user's real folder instead of a private copy, so other programs see it and it
+stays behind when the package is removed. Users who already had the app keep
+their private files. `%LOCALAPPDATA%` stays private.
+
+To give the users the files of the new version after an update, also where they
+changed them:
 
 ```powershell
-Set-MsixFileSystemWriteVirtualization -Disable `
+Set-MsixInstalledLocationVirtualization -ModifiedItems reset `
     -PackagePath 'C:\drop\App.msix' `
-    -OutputPath  'C:\drop\App-no-virt.msix'
+    -OutputPath  'C:\drop\App-writes.msix'
 ```
 
-To customise excluded directories (default: `LocalAppData`, `RoamingAppData`):
+Which setting for which place:
 
-```powershell
-Set-MsixFileSystemWriteVirtualization `
-    -PackagePath 'C:\drop\App.msix' `
-    -ExcludedDirectories '$(KnownFolder:LocalAppData)','$(KnownFolder:RoamingAppData)','VFS/ProgramFilesX64/App/Cache' `
-    -OutputPath 'C:\drop\App-virt-custom.msix'
-```
+| The app writes in | Use |
+|---|---|
+| its own folder (`C:\Program Files\WindowsApps\<package>`) | `Set-MsixInstalledLocationVirtualization`; PSF FileRedirection for Windows 10 before 2004 |
+| a fixed path such as `C:\Program Files\<App>` or `C:\ProgramData\<App>` | PSF FileRedirection (section 3) |
+| AppData, and other programs must see the files | `Set-MsixFileSystemWriteVirtualization` |
+| HKCU, and other programs must see the keys | `Set-MsixRegistryWriteVirtualization` |
+| HKLM | no manifest setting; PSF RegLegacyFixups (`docs/fixup-RegLegacy.md`) |
 
 ---
 
 ## 8. Fix Notepad++ plugins that want to write to Program Files
 
-The Notepad++ plugin manager extracts to `C:\Program Files\Notepad++\plugins\`.
-Out of the box this fails inside MSIX because the plugin manager probes
-write-access *before* extracting, and the probe returns "no" even though
-MSIX would virtualize the write.
-
-**Solution**: combine VFS virtualization (so the write *can* happen) with a
-PSF FileRedirection rule (so the *probe* also sees a writable path).
+The Notepad++ plugin manager puts a plugin in the `plugins` folder next to
+`notepad++.exe`. In a package that is the app's own folder, where Windows denies
+the write. The setting of section 7 allows it:
 
 ```powershell
 $pw = Read-Host -AsSecureString
 
-# 1. Ensure FS virtualization is enabled (the default — but make it explicit)
-Set-MsixFileSystemWriteVirtualization `
+Set-MsixInstalledLocationVirtualization `
     -PackagePath 'C:\drop\Notepadpp.msix' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
-    -OutputPath  'C:\drop\Notepadpp-step1.msix'
-
-# 2. Add PSF FileRedirection for the plugins path specifically
-$pluginsRedirect = New-MsixPsfFileRedirectionConfig `
-    -Base 'VFS\ProgramFilesX64\Notepad++\plugins' `
-    -Patterns '.*'
-
-Add-MsixPsfV2 `
-    -PackagePath 'C:\drop\Notepadpp-step1.msix' `
-    -Fixups @($pluginsRedirect) `
-    -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
-    -OutputPath  'C:\drop\Notepadpp-final.msix'
-
-Remove-Item 'C:\drop\Notepadpp-step1.msix'
+    -OutputPath  'C:\drop\Notepadpp-plugins.msix'
 ```
 
-Same pattern works for any plugin manager that does an access probe before
-extracting (7-Zip themes, Audacity plugins, etc.).
+The same goes for other apps that install plugins, themes or languages next to
+their program. PSF FileRedirection is not enough when the plugin is a DLL: the
+app can save it, but it does not load.
 
 ---
 
@@ -342,7 +337,9 @@ Invoke-MsixAutoFixFromAnalysis -Report $report `
 ```
 
 `-PreferManifestOverPsf` (default `$true`) skips PSF injection when a
-manifest-only fix covers the same symptom.
+manifest-only fix covers the same symptom. Pass `$false` when the package must
+also work on Windows 10 before 2004: the app then writes in its own folder
+through PSF FileRedirection.
 
 `Invoke-MsixAutoFixFromAnalysis` also picks up `AppExecutionAlias` findings
 (emitted by `Get-MsixAliasCandidate` for top-level user-facing executables

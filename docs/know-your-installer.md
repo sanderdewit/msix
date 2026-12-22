@@ -16,8 +16,9 @@ from [the MS Learn doc](https://learn.microsoft.com/windows/msix/packaging-tool/
 | Trait                                        | Tool                                                |
 |----------------------------------------------|-----------------------------------------------------|
 | Uses CWD-relative file lookups               | PSF working directory                              |
-| Writes log/config files next to the .exe     | FileRedirectionFixup                               |
-| Writes to HKLM\SOFTWARE\…                    | RegLegacyFixups                                    |
+| Writes log/config files next to the .exe     | `Set-MsixInstalledLocationVirtualization`          |
+| Writes to a fixed path in Program Files      | FileRedirectionFixup                               |
+| Writes to HKLM\SOFTWARE\…                    | RegLegacyFixups (`Hklm2Hkcu`)                      |
 | Needs a CLI argument from a Start-menu shortcut | PSF applications.arguments                      |
 | Drops legacy IContextMenu shell ext          | desktop9 + com namespace (Win11 21H2+)             |
 

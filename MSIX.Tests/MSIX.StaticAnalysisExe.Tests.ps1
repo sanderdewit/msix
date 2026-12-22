@@ -34,32 +34,9 @@ Describe 'Get-MsixStaticAnalysis robustness vs Application Executable shapes' -T
         $src | Should -Match '\$base = if \(\$hasDir\)'
     }
 
-    It 'Recommendation falls back to no -Base when the executable is at the package root' {
-        $src = Get-Content -LiteralPath (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\MSIX.Investigation.ps1')) -Raw
-        # The else branch must emit a -Base-less form.
-        $src | Should -Match "Apply FileRedirectionFixup -Patterns"
-    }
-}
-
-
-Describe 'Get-MsixStaticAnalysis idempotent ManifestFix detection' -Tag 'Static' {
-
-    It 'Source guards the FileSystemWriteVirtualization finding with -not $hasFsVirt' {
-        $src = Get-Content -LiteralPath (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\MSIX.Investigation.ps1')) -Raw
-        # The writable-file emission must be wrapped in an if (-not $hasFsVirt) block
-        # so packages that already declare the desktop6 element don't get the noise.
-        $src | Should -Match 'if \(-not \$hasFsVirt\)'
-        $src | Should -Match "local-name\(\)='FileSystemWriteVirtualization'"
-    }
-
-    It 'Source guards the manifest-alternative entries the same way' {
-        $src = Get-Content -LiteralPath (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\MSIX.Investigation.ps1')) -Raw
-        # Both alternatives must be suppressed when the corresponding fix
-        # is already in <Properties>. Single-quoted regex so PowerShell
-        # doesn't expand the literal $hasFsVirt / $hasRegVirt tokens.
-        ($src -match '(?s)if \(-not \$hasFsVirt\).*?Set-MsixFileSystemWriteVirtualization') | Should -BeTrue
-        ($src -match '(?s)if \(-not \$hasRegVirt\).*?Set-MsixRegistryWriteVirtualization') | Should -BeTrue
-    }
+    # What the finding says for a program in the package root, and that an
+    # already-fixed package does not get it again, is tested on real packages in
+    # MSIX.CompatibilityReport.Tests.ps1.
 }
 
 Describe 'Static analysis coverage for new manifest/autofix features' -Tag 'Static' {

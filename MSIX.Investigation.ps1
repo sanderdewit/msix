@@ -36,6 +36,42 @@ $script:FailurePatternMap = @(
     }
 )
 
+# Writing in the package's own folder (C:\Program Files\WindowsApps\<package>),
+# measured on Windows build 26100 as a user without administrator rights:
+#
+#   no setting, or desktop6:FileSystemWriteVirtualization    access denied
+#   uap10:InstalledLocationVirtualization (Windows 10 2004)  works, also for a DLL the app saves and loads
+#   PSF FileRedirectionFixup                                 works, but a DLL saved there does not load
+#
+# The uap10 setting is only for that path. A write to C:\Program Files\<app> or
+# C:\ProgramData\<app> still fails with it; PSF redirects those too.
+
+function _MsixGetOwnFolderWrite {
+    # The folder of the package where the app writes according to this finding,
+    # as -Base for New-MsixPsfFileRedirectionConfig: 'VFS/ProgramFilesX64/App/',
+    # or '' for the package root. Nothing when the finding is not about that.
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Finding)
+
+    if ($Finding.Category -eq 'ManifestFix:InstalledLocationVirtualization' -and
+        $Finding.Recommendation -match "-Base '((?:[^']|'')*)'") {
+        return $matches[1].Replace("''", "'")
+    }
+    if ($Finding.Category -eq 'FileRedirectionFixup' -and
+        $Finding.Symptom -match "\\WindowsApps\\[^\\]+\\((?:.+\\)?)[^\\]+' returned .*ACCESS[ _]?DENIED") {
+        return $matches[1].Replace('\', '/')
+    }
+}
+
+
+function _MsixTestInstalledLocationVirtualization {
+    # Does the manifest already let the app write in its own folder?
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [xml]$Manifest)
+
+    return [bool]$Manifest.SelectSingleNode("/*/*[local-name()='Extensions']/*[@Category='windows.installedLocationVirtualization']")
+}
+
 
 function Add-MsixDiagnosticTrace {
     <#
@@ -285,9 +321,6 @@ function Get-MsixStaticAnalysis {
 
     #>
     [CmdletBinding()]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
-        'PSUseDeclaredVarsMoreThanAssignments', 'hasRegVirt',
-        Justification = '$hasRegVirt is consumed later inside a switch ($f.Category) "RegLegacyFixups" branch; PSSA''s scope analyser misses it across the inner foreach.')]
     param(
         [Parameter(Mandatory)]
         [string]$PackagePath,
@@ -311,21 +344,10 @@ function Get-MsixStaticAnalysis {
         [xml]$manifest = Get-MsixManifest -Path "$workspace\AppxManifest.xml"
         $apps = @($manifest.Package.Applications.Application | Where-Object { $null -ne $_ })
 
-        # Idempotency cross-check: if the manifest already declares the
-        # desktop6 virtualization elements, suppress the corresponding
-        # ManifestFix:* findings below. Without this, every re-run of
-        # Get-MsixStaticAnalysis (or Invoke-MsixInvestigation) on an
-        # already-fixed package still surfaced the recommendation, telling
-        # the user to apply the fix they had already applied (issue #28).
-        #
-        # The matching check in Get-MsixHeuristicFindings is for the
-        # merged-in heuristic stream — this one covers the static-analysis
-        # path that emits its own writable-file finding.
-        $d6Uri = 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/6'
-        $hasFsVirt  = [bool]($manifest.Package.Properties.SelectSingleNode(
-            "*[local-name()='FileSystemWriteVirtualization' and namespace-uri()='$d6Uri']"))
-        $hasRegVirt = [bool]($manifest.Package.Properties.SelectSingleNode(
-            "*[local-name()='RegistryWriteVirtualization' and namespace-uri()='$d6Uri']"))
+        # A package that already has the fix does not get the writable-file
+        # finding again (issue #28). desktop6:FileSystemWriteVirtualization does
+        # not count: with it the app still can't write in its own folder.
+        $hasIlv = _MsixTestInstalledLocationVirtualization -Manifest $manifest
 
         # Detect existing PSF.
         # Use GetAttribute() rather than the PowerShell XML shorthand to avoid member-enumeration
@@ -393,11 +415,7 @@ function Get-MsixStaticAnalysis {
             }
 
             # Write-permission heuristic: log/cache/data files shipped under VFS.
-            # Skipped entirely when desktop6:FileSystemWriteVirtualization is
-            # already declared in <Properties> — the user has made an explicit
-            # choice (enabled or disabled) and re-recommending the fix would
-            # be noise.
-            if (-not $hasFsVirt) {
+            if (-not $hasIlv) {
                 # Apps whose Executable attribute is just a leaf filename
                 # (no '\' separator — e.g. "notepad++.exe" at the package
                 # root) have no "exe directory" to anchor the scan, so we
@@ -414,18 +432,12 @@ function Get-MsixStaticAnalysis {
                                                     $_.Name -match '^(settings|user|state)\.' }
                     if ($writableHints) {
                         $base = if ($hasDir) { ($exe.Substring(0, $exe.LastIndexOf('\'))).Replace('\','/') + '/' } else { '' }
-                        $recPsf = if ($base) {
-                            "Apply FileRedirectionFixup -Base '$base' -Patterns '.*\.log','.*\.tmp'"
-                        } else {
-                            # Package-root case: no -Base argument, the
-                            # default empty base matches the whole package.
-                            "Apply FileRedirectionFixup -Patterns '.*\.log','.*\.tmp'"
-                        }
+                        $recPsf = "Apply FileRedirectionFixup -Base '$(_MsixEscapeSingleQuote $base)' -Patterns '.*'"
                         $findings += [pscustomobject]@{
                             Severity        = 'Warning'
-                            Category        = 'ManifestFix:FileSystemWriteVirtualization'
+                            Category        = 'ManifestFix:InstalledLocationVirtualization'
                             Symptom         = 'Writable-looking files shipped inside the VFS payload.'
-                            Recommendation  = "Preferred (Win11+): Set-MsixFileSystemWriteVirtualization -PackagePath '$PackagePath'  | Alternative: $recPsf"
+                            Recommendation  = "Preferred (Windows 10 2004 and later): Set-MsixInstalledLocationVirtualization -PackagePath '$PackagePath'  | Alternative for older builds: $recPsf"
                             AppId           = $app.Id
                             Evidence        = ($writableHints | Select-Object -First 5 -ExpandProperty Name) -join ', '
                         }
@@ -520,7 +532,9 @@ function Get-MsixCompatibilityReport {
         Optional procmon process-name filter.
 
     .OUTPUTS
-        [pscustomobject] with Findings (array) and SuggestedFixups (hashtable[]).
+        [pscustomobject] with Findings (array), SuggestedFixups (hashtable[], for
+        Add-MsixPsfV2) and SuggestedManifestFixes (the cmdlets that solve a
+        finding with a manifest setting instead).
         .EXAMPLE
         # Full compatibility report for a package
         Get-MsixCompatibilityReport -PackagePath app.msix | ConvertTo-MsixReportHtml -OutputPath report.html
@@ -569,6 +583,12 @@ function Get-MsixCompatibilityReport {
 
     $allFindings = @($static) + @($dynamic) + @($traceFindings)
 
+    # Writes in the package's own folder: one manifest setting allows them. A
+    # package that has it needs nothing more, no PSF either: a trace that still
+    # shows a denied write there is from before the setting (issue #28).
+    $ownFolder = @($allFindings | Where-Object { $null -ne (_MsixGetOwnFolderWrite -Finding $_) }).Count -gt 0
+    $hasIlv    = $ownFolder -and (_MsixTestInstalledLocationVirtualization -Manifest (Get-MsixManifest -Path $PackagePath))
+
     # Synthesise concrete fixup hashtables for the ones we have enough info for
     $suggested = @()
     foreach ($f in $allFindings) {
@@ -577,10 +597,14 @@ function Get-MsixCompatibilityReport {
                 # We don't add a fixup; this is handled via -WorkingDirectory in Add-MsixPsfV2
             }
             'FileRedirectionFixup' {
-                # Pull base from the recommendation text
-                if ($f.Recommendation -match "-Base '([^']+)'") {
-                    $base = $matches[1]
-                    $suggested += New-MsixPsfFileRedirectionConfig -Base $base -Patterns '.*\.log', '.*\.tmp', '.*\.cache'
+                # PSF needs the folder: where the write was denied, or what the
+                # recommendation names. All files in it, as the app may write more
+                # than the trace shows.
+                $base   = _MsixGetOwnFolderWrite -Finding $f
+                $needed = if ($null -ne $base) { -not $hasIlv } else { $f.Recommendation -match "-Base '([^']+)'" }
+                if ($needed) {
+                    if ($null -eq $base) { $base = $matches[1] }
+                    $suggested += New-MsixPsfFileRedirectionConfig -Base $base -Patterns '.*'
                 }
             }
             'RegLegacyFixups' {
@@ -589,44 +613,20 @@ function Get-MsixCompatibilityReport {
         }
     }
 
-    # Synthesise manifest-only alternatives
-    $hasFsVirt = $false
-    $hasRegVirt = $false
-    if (@($allFindings | Where-Object Category -in 'FileRedirectionFixup', 'RegLegacyFixups').Count) {
-        [xml]$manifest = Get-MsixManifest -Path $PackagePath
-        $declared = "/*/*[local-name()='Properties']/*[namespace-uri()='$(Get-MsixManifestNamespaceUri -Prefix 'desktop6')' and local-name()='{0}']"
-        $hasFsVirt  = [bool]$manifest.SelectSingleNode(($declared -f 'FileSystemWriteVirtualization'))
-        $hasRegVirt = [bool]$manifest.SelectSingleNode(($declared -f 'RegistryWriteVirtualization'))
-    }
+    # There is no manifest setting for HKLM: desktop6:RegistryWriteVirtualization
+    # only changes where HKCU writes go.
     $manifestAlternatives = @()
-    foreach ($f in $allFindings) {
-        switch ($f.Category) {
-            'FileRedirectionFixup' {
-                # Skip the alternative when the manifest already declares it
-                # (issue #28: was still being recommended on already-fixed packages).
-                if (-not $hasFsVirt) {
-                    $manifestAlternatives += [pscustomobject]@{
-                        Cmdlet = 'Set-MsixFileSystemWriteVirtualization'
-                        Reason = 'Redirects writes to install dir without PSF (Win11+)'
-                    }
-                }
-            }
-            'RegLegacyFixups' {
-                if (-not $hasRegVirt) {
-                    $manifestAlternatives += [pscustomobject]@{
-                        Cmdlet = 'Set-MsixRegistryWriteVirtualization'
-                        Reason = 'Redirects HKLM writes without PSF (Win11+)'
-                    }
-                }
-            }
+    if ($ownFolder -and -not $hasIlv) {
+        $manifestAlternatives += [pscustomobject]@{
+            Cmdlet = 'Set-MsixInstalledLocationVirtualization'
+            Reason = 'Lets the app write in its own folder without PSF (Windows 10 2004 and later)'
         }
     }
 
-    # Not 'Select-Object -Unique': to that, any two hashtables are equal, and so
-    # are any two objects of one type, so only the first suggestion was left.
+    # Not 'Select-Object -Unique': to that, any two hashtables are equal, so only
+    # the first suggestion was left.
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $suggested = @($suggested | Where-Object { $seen.Add((_MsixGetNodeText -Value (_MsixConvertToNode -Value $_))) })
-    $manifestAlternatives = @($manifestAlternatives | Where-Object { $seen.Add($_.Cmdlet) })
 
     $report = [pscustomobject]@{
         PackagePath            = $PackagePath

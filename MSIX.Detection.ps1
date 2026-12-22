@@ -359,9 +359,9 @@ function Get-MsixNestedPackageCandidate {
 
 # Subdirectory names that strongly suggest "this app loads runtime extensions
 # from here". When the package's plugin manager probes write-access at startup
-# (or downloads new plugins into the path) those operations fail or vanish
-# under default MSIX containerisation. The autofix below turns each detected
-# directory into a per-user-writable carve-out.
+# (or downloads new plugins into the path) it gets access denied, as Windows
+# does not let an app write in its own folder. The PluginDirectory finding leads
+# to the fix: Set-MsixInstalledLocationVirtualization.
 $script:MsixPluginDirectoryNames = @(
     'plugins','plugin','Plugins',
     'extensions','extension','Extensions',
@@ -383,14 +383,13 @@ function Get-MsixPluginExtensionPoint {
         extension points (plugins, themes, add-ins, language packs).
 
     .DESCRIPTION
-        MSIX containerisation virtualises writes to the install directory.
+        Windows does not let a packaged app write in its own folder.
         Apps with a plugin/theme manager typically:
 
-          - probe write-access on the plugin folder at startup (and fail
-            before any virtualised write happens),
-          - download new plugins into %ProgramFiles%\<app>\plugins\ which
-            virtualises to a per-user shadow path the unmodified plugin
-            enumerator never looks at.
+          - probe write-access on the plugin folder at startup, and
+          - download new plugins into it.
+
+        Both get access denied.
 
         This scanner finds those directories from three independent signals
         so we never recommend a fix for an unrelated folder that just happens
@@ -408,9 +407,8 @@ function Get-MsixPluginExtensionPoint {
              folder (heuristic: we resolve the Application's Executable
              attribute and only flag folders that live alongside it).
 
-        Detection-only — pair with the Invoke-MsixAutoFixFromAnalysis
-        PluginDirectory stage (or call Set-MsixFileSystemWriteVirtualization
-        directly) to apply the fix.
+        Detection-only — pair with Invoke-MsixAutoFixFromAnalysis (or call
+        Set-MsixInstalledLocationVirtualization directly) to apply the fix.
 
     .PARAMETER PackagePath
         The .msix to scan (read-only).

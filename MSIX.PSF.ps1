@@ -27,7 +27,8 @@ function New-MsixPsfFileRedirectionConfig {
 
     .PARAMETER Base
         Folder (relative to the chosen path type) whose contents are subject
-        to redirection. Use 'logs' for VFS\ProgramFilesX64\<App>\logs etc.
+        to redirection: 'VFS/ProgramFilesX64/<App>/logs', or '' for the whole
+        package except its VFS folder.
 
     .PARAMETER Patterns
         One or more regex strings matched against filenames in -Base.
@@ -41,7 +42,7 @@ function New-MsixPsfFileRedirectionConfig {
 
     .EXAMPLE
         # Chain into Add-MsixPsfV2
-        $fixup = New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log','.*\.tmp'
+        $fixup = New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/App/logs' -Patterns '.*\.log','.*\.tmp'
         Add-MsixPsfV2 -PackagePath app.msix -Fixups @($fixup) `
             -Pfx cert.pfx -PfxPassword $pw
     #>
@@ -49,12 +50,20 @@ function New-MsixPsfFileRedirectionConfig {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
     param(
         [Parameter(Mandatory)]
+        [AllowEmptyString()]
         [string]$Base,
         [Parameter(Mandatory)]
         [string[]]$Patterns,
         [ValidateSet('packageRelative', 'packageDriveRelative', 'knownFolderRelative')]
         [string]$PathType = 'packageRelative'
     )
+    if ($PathType -eq 'packageRelative' -and -not $Base.Trim('/', '\')) {
+        # To PSF, every path on the PC is a path under VFS in the package:
+        # C:\Data is VFS\AppVPackageDrive\Data. Without this, whatever the app saves
+        # anywhere, also in Documents, lands in the private folder of the package.
+        $Base     = ''
+        $Patterns = @($Patterns | ForEach-Object { "(?!VFS\\)(?:$_)" })
+    }
     return @{
         dll    = 'FileRedirectionFixup.dll'
         config = @{
@@ -74,7 +83,7 @@ function New-MsixPsfRegLegacyConfig {
           - ModifyKeyAccess   downgrade FULL/RW masks (default)
           - FakeDelete        report success when the app may not delete a key
           - DeletionMarker    let the app see a key as deleted
-          - Hklm2Hkcu         redirect HKLM writes to HKCU (per-user)
+          - Hklm2Hkcu         send keys that the app creates under HKLM to HKCU (per-user)
 
     .PARAMETER Hive
         Registry hive the rule applies to: HKCU or HKLM.
@@ -85,7 +94,9 @@ function New-MsixPsfRegLegacyConfig {
         key itself and everything under it. Or a regular expression for the
         whole path, with double backslashes: 'SOFTWARE\\(App|Tool).*'.
 
-        PSF has no patterns for Hklm2Hkcu: it redirects every write to HKLM.
+        PSF has no patterns for Hklm2Hkcu: it is for every key that the app
+        creates under HKLM. Such a key starts empty. A key that the app only
+        opens for writing stays denied.
 
     .PARAMETER Type
         Behaviour: ModifyKeyAccess (default), FakeDelete, DeletionMarker,
@@ -110,7 +121,7 @@ function New-MsixPsfRegLegacyConfig {
             -Patterns 'SOFTWARE\App\Uninstall'
 
     .EXAMPLE
-        # Send legacy HKLM writes to HKCU instead, then chain into Add-MsixPsfV2
+        # Send the keys that the app creates to HKCU, then chain into Add-MsixPsfV2
         $fixup = New-MsixPsfRegLegacyConfig -Type Hklm2Hkcu -Hive HKLM `
             -Patterns 'SOFTWARE\App\*'
         Add-MsixPsfV2 -PackagePath app.msix -Fixups @($fixup) `
@@ -615,7 +626,7 @@ function _MsixConvertToPsfFixup {
             switch ($type) {
                 'HKLM2HKCU' {
                     if (@($patterns | Where-Object { $_ -ne '.*' })) {
-                        Write-MsixLog -Level Warning -Message "PSF redirects every write to HKLM for Hklm2Hkcu, not only: $(@($rule['patterns']) -join ', ')"
+                        Write-MsixLog -Level Warning -Message "PSF applies Hklm2Hkcu to every key under HKLM, not only: $(@($rule['patterns']) -join ', ')"
                     }
                     [ordered]@{ type = $type; hive = $rule['hive'] }
                 }

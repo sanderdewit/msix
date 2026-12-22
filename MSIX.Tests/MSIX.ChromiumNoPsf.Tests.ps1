@@ -66,7 +66,10 @@ $apps
                 [pscustomobject]@{ Severity = 'Info'; Category = 'PluginDirectory'; Symptom = 'x'; Recommendation = 'y'; AppId = $null
                                    Evidence = "$script:ChromeApp\158.0.8127.89\Locales" }
             ) + @($Extra)
-            SuggestedFixups = @( New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/Google/Chrome/Application' -Patterns '.*\.log' )
+            SuggestedFixups = @(
+                New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/Google/Chrome/Application' -Patterns '.*'
+                New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\*'
+            )
         }
     }
 }
@@ -178,40 +181,44 @@ Describe 'Auto-fix stages leave PSF out for a Chromium-based target' -Tag 'AutoF
     }
 
     BeforeEach {
-        Mock -ModuleName MSIX Set-MsixFileSystemWriteVirtualization { }
+        Mock -ModuleName MSIX Set-MsixInstalledLocationVirtualization { }
         Mock -ModuleName MSIX Add-MsixPsfV2 { }
     }
 
-    It 'PluginDirectory keeps only its manifest change, InjectPsf is skipped, both with the reason' {
+    It 'gets the manifest setting; InjectPsf is skipped with the reason' {
         $out = @(Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:ChromeZip) -SkipSigning -Confirm:$false 6>&1)
         $log = $out | Out-String -Width 4096
-        $log | Should -Match "\[Warning\] PluginDirectory: not injecting PSF: Application 'GOOGLE\.CHROME' runs a Chromium-based executable .*chrome_elf\.dll.*Chromium's sandboxed child processes \(renderer, GPU, utility\) don't take the injected PSF runtime, which slows or breaks the start\."
-        $log | Should -Match "\[Warning\] InjectPsf: not injecting PSF: Application 'GOOGLE\.CHROME'"
-        $plan = @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan)
-        @($plan.Stage) | Should -Be @('PluginDirectory')
-        $plan[0].Reason | Should -Match 'manifest only'
-        Should -Invoke -ModuleName MSIX Set-MsixFileSystemWriteVirtualization -Times 1 -Exactly
+        $log | Should -Match "\[Warning\] InjectPsf: not injecting PSF: Application 'GOOGLE\.CHROME' runs a Chromium-based executable .*chrome_elf\.dll.*Chromium's sandboxed child processes \(renderer, GPU, utility\) don't take the injected PSF runtime, which slows or breaks the start\."
+        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan.Stage) | Should -Be @('InstalledLocationVirtualization')
+        Should -Invoke -ModuleName MSIX Set-MsixInstalledLocationVirtualization -Times 1 -Exactly
         Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 0 -Exactly
     }
 
-    It 'a non-Chromium package still gets PSF as before' {
+    It 'a non-Chromium package gets PSF for what the manifest setting does not solve' {
         $out = @(Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:PlainZip) -SkipSigning -Confirm:$false 6>$null)
-        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan.Stage) | Should -Be @('PluginDirectory', 'InjectPsf')
-        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 2 -Exactly
+        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan.Stage) | Should -Be @('InstalledLocationVirtualization', 'InjectPsf')
+        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 1 -Exactly
+        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 1 -Exactly -ParameterFilter { @($Fixups).Count -eq 1 -and $Fixups[0].dll -eq 'RegLegacyFixups.dll' }
     }
 
     It 'a Chromium package that already carries PSF is not touched by the rule' {
         $out = @(Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:PsfChromeZip) -SkipSigning -Confirm:$false 6>$null)
-        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan.Stage) | Should -Be @('PluginDirectory', 'InjectPsf')
-        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 2 -Exactly
+        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan.Stage) | Should -Be @('InstalledLocationVirtualization', 'InjectPsf')
+        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 1 -Exactly
     }
 
-    It '-LegacyPluginFix (PSF only) plans no PluginDirectory stage for Chrome' {
-        $log = Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:ChromeZip) -LegacyPluginFix -DryRun 6>&1 | Out-String -Width 4096
+    It '<Option> (PSF instead of the setting) plans nothing for Chrome, and PSF for a plain app' -ForEach @(
+        @{ Option = '-LegacyPluginFix';              With = @{ LegacyPluginFix = $true } }
+        @{ Option = '-PreferManifestOverPsf $false'; With = @{ PreferManifestOverPsf = $false } }
+    ) {
+        $out = @(Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:ChromeZip) @With -DryRun 6>&1)
+        $log = $out | Out-String -Width 4096
         $log | Should -Match 'PluginDirectory: not injecting PSF'
-        $log | Should -Not -Match '==> PluginDirectory'
-        $r = Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:ChromeZip) -LegacyPluginFix -DryRun 6>$null
-        @($r.Plan | Where-Object Stage -eq 'PluginDirectory') | Should -BeNullOrEmpty
+        $log | Should -Match 'InjectPsf: not injecting PSF'
+        @(($out | Where-Object { $_.PSObject.Properties['Plan'] }).Plan) | Should -BeNullOrEmpty
+
+        $plain = Invoke-MsixAutoFixFromAnalysis -Report (New-PluginReport -PackagePath $script:PlainZip) @With -DryRun 6>$null
+        @($plain.Plan.Stage) | Should -Be @('PluginDirectory', 'InjectPsf')
     }
 
     It 'DeduplicateBundledRuntime declares the framework without the PSF env wiring' {
@@ -253,12 +260,12 @@ Describe 'A Chrome-like package on real MakeAppx' -Tag 'Integration' {
     }
     BeforeEach { if (-not $script:ToolingAvailable) { Set-ItResult -Skipped -Because 'MakeAppx not available.' } }
 
-    It 'the post-process gets its write-virtualization change and no PsfLauncher' {
+    It 'the post-process may write in its own folder and gets no PsfLauncher' {
         $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'chrome.msix') -Executable "$script:ChromeApp\chrome.exe" `
                 -Files @($script:ChromeFiles | Where-Object { $_ -notlike '*\chrome.exe' } | ForEach-Object { @{ Path = $_; Bytes = [byte[]](0x4D, 0x5A) } })
         $out = Join-Path $script:Dir 'chrome-fixed.msix'
         $report = New-PluginReport -PackagePath $fx.PackagePath -Extra @(
-            [pscustomobject]@{ Severity = 'Info'; Category = 'ManifestFix:FileSystemWriteVirtualization'; Symptom = 'x'; Recommendation = 'y'; Evidence = 'z' })
+            [pscustomobject]@{ Severity = 'Info'; Category = 'ManifestFix:InstalledLocationVirtualization'; Symptom = 'x'; Recommendation = 'y'; Evidence = 'z' })
 
         $null = Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath $out -SkipSigning -Confirm:$false 6>$null
 
@@ -267,7 +274,8 @@ Describe 'A Chrome-like package on real MakeAppx' -Tag 'Integration' {
         @($names | Where-Object { $_ -match 'PsfLauncher|PsfRuntime|FileRedirectionFixup' }) | Should -BeNullOrEmpty
         [xml]$m = Get-MsixManifest -Path $out
         $m.SelectSingleNode("//*[local-name()='Application']").GetAttribute('Executable') | Should -BeExactly "$script:ChromeApp\chrome.exe"
-        $m.SelectSingleNode("//*[local-name()='Properties']/*[local-name()='FileSystemWriteVirtualization']").InnerText | Should -Be 'disabled'
+        @($m.SelectNodes("/*/*[local-name()='Extensions']/*[@Category='windows.installedLocationVirtualization']")).Count | Should -Be 1
+        $m.SelectSingleNode("//*[local-name()='FileSystemWriteVirtualization']") | Should -BeNullOrEmpty
         if (Test-Path -LiteralPath $fx.StagingFolder) { Remove-Item -LiteralPath $fx.StagingFolder -Recurse -Force }
     }
 }

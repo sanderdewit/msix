@@ -85,7 +85,7 @@ Describe 'Settings in the form PSF reads' -Tag 'Builders' {
 
     It 'warns about <Name>' -ForEach @(
         @{ Name = 'an access PSF does not know'; Fixup = { New-MsixPsfRegLegacyConfig -Hive HKLM -Access NotAllowed -Patterns 'SOFTWARE\App' }; Message = "does not know the RegLegacyFixups access 'NotAllowed'" }
-        @{ Name = 'a rule that covers more than it says'; Fixup = { New-MsixPsfRegLegacyConfig -Type Hklm2Hkcu -Hive HKLM -Patterns 'SOFTWARE\App\*' }; Message = 'every write to HKLM' }
+        @{ Name = 'a rule that covers more than it says'; Fixup = { New-MsixPsfRegLegacyConfig -Type Hklm2Hkcu -Hive HKLM -Patterns 'SOFTWARE\App\*' }; Message = 'every key under HKLM' }
     ) {
         $fixups = @(& $Fixup)
         New-MsixPsfConfig -Manifest $script:Manifest -Fixups $fixups 6>&1 | Out-String -Width 4096 | Should -Match "\[Warning\].*$Message"

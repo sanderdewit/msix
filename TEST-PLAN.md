@@ -156,55 +156,47 @@ Install. From `cmd` or `pwsh`: `lab.exe`. The packaged executable should launch.
 
 ---
 
-## Scenario 4 — FileSystem write virtualization (the Notepad++ plugin case)
+## Scenario 4 — Writing in the app's own folder (the Notepad++ plugin case)
 
-Verifies the plugin-install path works when virtualization is properly enabled,
-and that disabling it correctly redirects writes.
+Verifies that an app can write next to its own program after
+`Set-MsixInstalledLocationVirtualization`, and cannot without it.
 
 ### Setup
 
-- Windows 10 2004 (build 19041) or later.
-- A packaged app that writes to `C:\Program Files\<App>\plugins\` (e.g.
-  a packaged Notepad++ with the plugin manager).
+- Windows 10 2004 (build 19041) or later, signed in as a user without
+  administrator rights.
+- A packaged app that writes next to its program (e.g. a packaged Notepad++
+  with the plugin manager).
 
 ### Steps
 
 ```powershell
-# Default: enable virtualization, exclude user-data paths
-Set-MsixFileSystemWriteVirtualization `
+Set-MsixInstalledLocationVirtualization `
     -PackagePath 'C:\lab\Notepadpp.msix' `
-    -OutputPath  'C:\lab\Notepadpp-virt.msix'
+    -OutputPath  'C:\lab\Notepadpp-writes.msix'
 ```
 
-Install. Open the packaged Notepad++. Use the plugin manager to install a
-plugin (e.g. NppExport). Verify the plugin loads on next launch.
+Install the original package first. Open the packaged Notepad++ and use the
+plugin manager to install a plugin (e.g. NppExport): that fails. Then install
+`Notepadpp-writes.msix`, do the same, and start Notepad++ again.
 
 ### Expected
 
-- Manifest gains `<desktop6:FileSystemWriteVirtualization>enabled</...>` under
-  `<Properties>`.
-- `<virtualization:FileSystemWriteVirtualization>/<ExcludedDirectories>` lists
-  `LocalAppData` and `RoamingAppData`.
+- Manifest gains `<uap10:Extension Category="windows.installedLocationVirtualization">`
+  under `<Package>/<Extensions>`.
 - `MaxVersionTested` ≥ 10.0.19041.0.
-- `rescap:Capability Name="unvirtualizedResources"` added automatically.
-- The plugin installs and loads. Writes to
-  `C:\Program Files\Notepad++\plugins\` actually land in
-  `%LOCALAPPDATA%\Packages\<PFID>\LocalCache\Local\VFS\ProgramFilesX64\Notepad++\plugins\`.
+- No capability is added.
+- The plugin installs and loads. Its files are in
+  `%LOCALAPPDATA%\Packages\<PFID>\LocalCache\Local\Microsoft\WritablePackageRoot\VFS\ProgramFilesX64\Notepad++\plugins\`.
 
-### If the plugin install still fails
+`Set-MsixFileSystemWriteVirtualization` does not help here: with it, the write
+still fails with error 5 (access denied). It is about AppData only.
 
-Add PSF FileRedirection as a secondary layer. See `docs/fixup-FileRedirection.md`.
-Plugin managers that probe write-access with `CreateFile` before extracting
-sometimes need the API-level interception that PSF provides.
+### An app that writes to a fixed path
 
-```powershell
-$plug = New-MsixPsfFileRedirectionConfig `
-    -Base 'VFS\ProgramFilesX64\Notepad++\plugins' `
-    -Patterns '.*'
-Add-MsixPsfV2 -PackagePath 'C:\lab\Notepadpp-virt.msix' `
-    -Fixups @($plug) `
-    -OutputPath 'C:\lab\Notepadpp-virt-psf.msix'
-```
+An app that writes to `C:\Program Files\<App>` or `C:\ProgramData\<App>` instead
+of to the folder it runs from needs PSF FileRedirection. See
+`docs/fixup-FileRedirection.md`.
 
 ---
 
@@ -217,16 +209,18 @@ Verifies `Set-MsixRegistryWriteVirtualization`.
 ```powershell
 Set-MsixRegistryWriteVirtualization `
     -PackagePath 'C:\lab\App.msix' `
-    -ExcludedKeys 'SOFTWARE\Vendor\PublicConfig' `
     -OutputPath  'C:\lab\App-reg.msix'
 ```
 
-Install. Use the app to write to `HKEY_LOCAL_MACHINE\SOFTWARE\App\...`.
-The write should land in the per-user package hive
+Install the original package and let the app write to
+`HKEY_CURRENT_USER\SOFTWARE\App`. The key is not visible in regedit: it is in the
+private hive of the package
 (`%LOCALAPPDATA%\Packages\<PFID>\SystemAppData\Helium\User.dat`).
 
-The excluded key `SOFTWARE\Vendor\PublicConfig` should write to the real
-HKLM (if the app has the right ACLs).
+Then install `App-reg.msix` and do the same. The key is now visible in regedit.
+
+The setting changes nothing under HKLM. A key that the package itself holds
+stays read-only (error 5), and other keys need the rights they always need.
 
 ---
 

@@ -1428,17 +1428,21 @@ function Get-MsixHeuristicFinding {
         }
     } catch { _MsixAddScannerError -Findings $out -Scanner 'BundledRuntime' -ErrorRecord $_ }
 
-    # Plugin / extension-point directories. Default fix path is
-    # selective FileSystemWriteVirtualization (Win10 19041+); operators on
-    # older fleets can opt into PSF FileRedirection via -LegacyPluginFix on
-    # Invoke-MsixAutoFixFromAnalysis.
+    # Plugin / extension-point directories. The app may not write there, unless
+    # the manifest has uap10:InstalledLocationVirtualization (Windows 10 2004 and
+    # later); then there is nothing left to fix. For older builds there is PSF
+    # FileRedirection (-LegacyPluginFix on Invoke-MsixAutoFixFromAnalysis).
     try {
-        foreach ($p in Get-MsixPluginExtensionPoint -PackagePath $PackagePath -WorkspacePath $shared) {
+        $pluginDirs = @()
+        if (-not (_MsixTestInstalledLocationVirtualization -Manifest (Get-MsixManifest -Path $shared))) {
+            $pluginDirs = @(Get-MsixPluginExtensionPoint -PackagePath $PackagePath -WorkspacePath $shared)
+        }
+        foreach ($p in $pluginDirs) {
             $out.Add([pscustomobject]@{
                 Severity = 'Info'
                 Category = 'PluginDirectory'
                 Symptom  = "Likely runtime extension folder: $($p.Name) ($($p.FileCount) entries)"
-                Recommendation = "Set-MsixFileSystemWriteVirtualization -PackagePath '$PackagePath' -ExcludedDirectories @('$(_MsixEscapeSingleQuote ($p.RelativePath -replace '\\','/'))')  (modern: desktop6+virtualization carve-out)  OR  Add-MsixPsfV2 -Fixups (New-MsixPsfFileRedirectionConfig -Base '$(_MsixEscapeSingleQuote ($p.RelativePath -replace '\\','/'))' -Patterns '.*')  (legacy: PSF route)"
+                Recommendation = "Set-MsixInstalledLocationVirtualization -PackagePath '$PackagePath'  (Windows 10 2004 and later)  OR  Add-MsixPsfV2 -Fixups (New-MsixPsfFileRedirectionConfig -Base '$(_MsixEscapeSingleQuote ($p.RelativePath -replace '\\','/'))' -Patterns '.*')  (older builds; a DLL that the app saves there does not load)"
                 Evidence = $p.RelativePath
                 AppId    = $null
             })

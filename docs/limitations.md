@@ -7,9 +7,9 @@ module exposes this same data programmatically via `Get-MsixLimitations`
 | Severity | Limitation                                                    | Workaround                                  |
 |----------|---------------------------------------------------------------|---------------------------------------------|
 | blocker  | Drivers are not supported                                     | Ship driver as separate signed installer    |
-| medium   | Install dir is read-only at runtime                           | FileRedirectionFixup (PSF)                  |
+| medium   | Install dir is read-only at runtime                           | `Set-MsixInstalledLocationVirtualization` (Windows 10 2004+) or FileRedirectionFixup (PSF) |
 | medium   | CWD defaults to `System32`                                    | `-WorkingDirectory` in PSF config           |
-| medium   | HKLM writes go to a private hive                              | RegLegacyFixups, or external config script  |
+| medium   | HKLM keys of the package are read-only                        | RegLegacyFixups (`Hklm2Hkcu`), or external config script |
 | medium   | AppData is private per package                                | Use Documents/ProgramData for shared state  |
 | medium   | In-process shell extensions blocked                           | desktop9 (Win11) or desktop4 IExplorerCommand|
 | medium   | WinSxS shared assemblies cannot load                          | Statically link or ship the DLLs            |
@@ -49,7 +49,8 @@ whether X is in the table above before assuming. The following commonly-cited
 
 - **Custom CLI arguments in shortcuts** — PSF arguments field.
 - **Working-directory issues** — PSF working directory.
-- **Writes to the install folder** — FileRedirectionFixup.
+- **Writes to the install folder** — `uap10:InstalledLocationVirtualization` in the
+  manifest, or FileRedirectionFixup.
 - **Legacy IContextMenu shell extensions** — desktop9 namespace (Win11 21H2+).
 - **First-launch icon copying / shortcut creation** — PSF startScript.
 

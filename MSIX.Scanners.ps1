@@ -34,11 +34,11 @@ function _MsixResolveScanWorkspace {
     - When -WorkspacePath is supplied: returns it with Owned=$false (the caller
       unpacked it and is responsible for cleanup).
     - Otherwise: unpacks $PackagePath into a fresh workspace and returns it with
-      Owned=$true (the scanner must Remove-Item it in its finally).
+      Owned=$true (the scanner must pass it to _MsixRemoveScratch in its finally).
 
     The scanner pattern becomes:
       $ws = _MsixResolveScanWorkspace -PackagePath $PackagePath -WorkspacePath $WorkspacePath -Label 'unin'
-      try { ... scan $ws.Path ... } finally { if ($ws.Owned) { Remove-Item ... } }
+      try { ... scan $ws.Path ... } finally { if ($ws.Owned) { _MsixRemoveScratch ... } }
     #>
     [OutputType([hashtable])]
     param(
@@ -64,7 +64,7 @@ function _MsixResolveScanWorkspace {
         $r = Invoke-MsixProcess -FilePath (_MsixToolPath -Name 'MakeAppx.exe' -Root $toolsRoot) -ArgumentList @('unpack', '/p', $fileinfo.FullName, '/d', $workspace, '/o')
         Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx unpack'
     } catch {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
         throw
     }
     return @{ Path = $workspace; Owned = $true }
@@ -131,7 +131,7 @@ function Get-MsixUninstallerCandidate {
                 }
             }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -235,7 +235,7 @@ function Get-MsixUpdaterCandidate {
                 }
             }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -316,7 +316,7 @@ function Get-MsixUninstallRegistryEntry {
             _MsixCloseOfflineHive -Hive $hive
         }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -409,7 +409,7 @@ function Get-MsixRunKeyEntry {
         }
         return $hits.ToArray() | Sort-Object Hive,Match -Unique
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -782,7 +782,7 @@ function Get-MsixShellContextMenuEntry {
             if (-not $seen[$key]) { $seen[$key] = $true; $true } else { $false }
         })
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -890,7 +890,7 @@ function Get-MsixServiceEntry {
             if (-not $seen[$_.Name]) { $seen[$_.Name] = $true; $true } else { $false }
         })
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -1018,7 +1018,7 @@ function Get-MsixShellHandlerEntry {
             if (-not $seen[$key]) { $seen[$key] = $true; $true } else { $false }
         })
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -1092,7 +1092,7 @@ function Get-MsixComServerEntry {
                         $dll    = _MsixOfflineGetValue -Parent $hive -SubKey $ipBase -Name ''
                         if ($dll) {
                             $thread = _MsixOfflineGetValue -Parent $hive -SubKey $ipBase -Name 'ThreadingModel'
-                            $vfsDll = _MsixAbsoluteToVfsRelativeDirect -AbsPath $dll -WorkspacePath $workspace
+                            $vfsDll = _MsixRegPathToVfsRelative -RegPath $dll -WorkspacePath $workspace
                             $results.Add([pscustomobject]@{
                                 Clsid          = $clsid
                                 ServerType     = 'InProc'
@@ -1129,7 +1129,7 @@ function Get-MsixComServerEntry {
             if (-not $seen[$key]) { $seen[$key] = $true; $true } else { $false }
         })
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -1234,7 +1234,7 @@ function Get-MsixAliasCandidate {
             }
         }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -1414,11 +1414,13 @@ function Get-MsixHeuristicFinding {
     # Bundled runtimes (JRE/.NET/Python) - dedupe candidates (issue #130).
     try {
         foreach ($rt in (Get-MsixBundledRuntime -PackagePath $PackagePath -WorkspacePath $shared)) {
+            $dedupeNote = 'autofix: pass -DeduplicateBundledRuntime + the framework identity to Invoke-MsixAutoFixFromAnalysis'
+            if (-not $rt.CanAutoFix) { $dedupeNote = "no autofix: $($rt.Blocker)" }
             $out.Add([pscustomobject]@{
                 Severity       = 'Info'
                 Category       = 'BundledRuntime'
                 Symptom        = "Package bundles a private $($rt.Kind) runtime ($($rt.SizeMB) MB at $($rt.RuntimeRoot)) - its own servicing point on every update."
-                Recommendation = "Package the runtime ONCE with New-MsixFrameworkPackage, then wire this app to it: Add-MsixRuntimeDependency -PackagePath '$PackagePath' -FrameworkName <name> -FrameworkMinVersion <ver> -FrameworkPublisher <publisher> -Runtime $($rt.Kind)  (autofix: pass -DeduplicateBundledRuntime + the framework identity to Invoke-MsixAutoFixFromAnalysis)"
+                Recommendation = "Package the runtime ONCE with New-MsixFrameworkPackage, then wire this app to it: Add-MsixRuntimeDependency -PackagePath '$PackagePath' -FrameworkName <name> -FrameworkMinVersion <ver> -FrameworkPublisher <publisher> -Runtime $($rt.Kind)  ($dedupeNote)"
                 Evidence       = $rt.RuntimeRoot
                 AppId          = $null
                 RuntimeEntries = @($rt)
@@ -1653,6 +1655,7 @@ function Get-MsixHeuristicFinding {
                 Recommendation = 'Remove these files and deploy the nested packages separately (Intune / SCCM staging, or a startScript wrapper that calls winget / msiexec on a staged copy).'
                 Evidence       = ($nested | Select-Object -First 3 -ExpandProperty Name) -join ', '
                 AppId          = $null
+                NestedPackages = $nested
             })
         }
     } catch {
@@ -1673,17 +1676,6 @@ function Get-MsixHeuristicFinding {
                 $exts    = @($mf.Package.Extensions.Extension | Where-Object { $null -ne $_ })
                 $appExts = @($mf.Package.Applications.Application.Extensions.Extension | Where-Object { $null -ne $_ })
 
-                # FileSystem/RegistryWriteVirtualization live in <Properties> (desktop6 namespace),
-                # NOT in <Extensions>. Check for the flag element by local name + namespace-uri.
-                # <Properties> is required in a valid manifest but can be absent in a
-                # malformed/minimal one; guard so its absence doesn't NRE the block.
-                $d6Uri      = 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/6'
-                $props      = $mf.Package.Properties
-                $hasFsVirt  = [bool]($props -and $props.SelectSingleNode(
-                    "*[local-name()='FileSystemWriteVirtualization' and namespace-uri()='$d6Uri']"))
-                $hasRegVirt = [bool]($props -and $props.SelectSingleNode(
-                    "*[local-name()='RegistryWriteVirtualization' and namespace-uri()='$d6Uri']"))
-                $hasInstVirt = ($exts.Category -contains 'windows.installedLocationVirtualization')
                 # LoaderSearchPathOverride can be at Package-level OR Application-level
                 # (the function was moved to Application-level; check both for idempotency).
                 $hasLoaderOv = $false
@@ -1693,32 +1685,10 @@ function Get-MsixHeuristicFinding {
                     }
                 }
 
-                # If we already detected write-permission risk via static or
-                # trace findings AND the package isn't using the manifest fix,
-                # surface that as a more lightweight alternative to PSF.
-                $needsWriteFix = $out | Where-Object Category -in 'FileRedirectionFixup','UninstallerArtifact'
-                if ($needsWriteFix -and -not $hasFsVirt -and -not $hasInstVirt) {
-                    $out.Add([pscustomobject]@{
-                        Severity = 'Info'
-                        Category = 'ManifestFix:FileSystemWriteVirtualization'
-                        Symptom  = 'Package writes to its install location but no manifest virtualization extension is set.'
-                        Recommendation = "Set-MsixFileSystemWriteVirtualization -PackagePath '$PackagePath'  (Win10 19041+; alternative to PSF FileRedirectionFixup for the broad case)"
-                        Evidence = 'No desktop6:FileSystemWriteVirtualization in <Properties>'
-                        AppId    = $null
-                    })
-                }
-
-                $needsRegFix = $out | Where-Object Category -eq 'RegLegacyFixups'
-                if ($needsRegFix -and -not $hasRegVirt) {
-                    $out.Add([pscustomobject]@{
-                        Severity = 'Info'
-                        Category = 'ManifestFix:RegistryWriteVirtualization'
-                        Symptom  = 'Package writes to HKLM but no manifest registry virtualization is set.'
-                        Recommendation = "Set-MsixRegistryWriteVirtualization -PackagePath '$PackagePath'  (Win10 19041+; alternative to RegLegacy Hklm2Hkcu)"
-                        Evidence = 'No desktop6:RegistryWriteVirtualization in <Properties>'
-                        AppId    = $null
-                    })
-                }
+                # No write-virtualization findings here: denied writes are known
+                # only from traces, and Get-MsixCompatibilityReport turns those
+                # into SuggestedManifestFixes. (An uninstaller left in the
+                # package says nothing about where the app writes.)
 
                 # HKLM Run keys but no startupTask extension
                 $hasStartupTask = $false
@@ -1771,8 +1741,9 @@ function Get-MsixHeuristicFinding {
                 # Suppress ComServer finding if all CLSIDs are already declared in the manifest
                 $comFinding = @($out | Where-Object Category -eq 'ComServer')
                 if ($comFinding) {
-                    $declaredClsids = @($mf.SelectNodes("//*[local-name()='Class']/@Id") | ForEach-Object { $_.Value })
-                    $stillMissing   = @($comFinding[0].ComEntries | Where-Object { $_.Clsid -notin $declaredClsids })
+                    # The manifest writes a class id without the braces the registry uses.
+                    $declaredClsids = @($mf.SelectNodes("//*[local-name()='Class']/@Id") | ForEach-Object { $_.Value.Trim('{', '}') })
+                    $stillMissing   = @($comFinding[0].ComEntries | Where-Object { ([string]$_.Clsid).Trim('{', '}') -notin $declaredClsids })
                     if (-not $stillMissing) {
                         [void]$out.Remove($comFinding[0])
                     } elseif ($stillMissing.Count -lt $comFinding[0].ComEntries.Count) {
@@ -1818,7 +1789,7 @@ function Get-MsixHeuristicFinding {
 
     } finally {
         # The single shared workspace is always cleaned up here.
-        Remove-Item -LiteralPath $shared -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $shared
     }
 
     return $out
@@ -1909,7 +1880,7 @@ function Get-MsixPackageCertificateCandidate {
         }
         return @($results)
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -1917,6 +1888,70 @@ function Get-MsixPackageCertificateCandidate {
 
 
 #region Bundled runtime candidates (issue #130) ------------------------------
+
+function _MsixTestRuntimeFile {
+    <#
+    Whether one file below a bundled runtime's folder is part of that runtime.
+    -Path is the path below the folder. Deduplication deletes the whole folder,
+    so anything not recognised here counts as the app's own file and keeps the
+    runtime out of the automatic fix: a runtime that stays is only a size
+    problem, a deleted app file breaks the app.
+    #>
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [ValidateSet('Java', 'DotNet', 'Python')] [string]$Kind,
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [string]$FullName,
+        [string]$JavaProduct
+    )
+    $crt = '(api-ms-win-|concrt|msvcp|msvcr|ucrtbase|vccorlib|vcruntime)[^\\]*\.dll$'
+    switch ($Kind) {
+        'DotNet' {
+            # The layout of a .NET installation (DOTNET_ROOT).
+            return $Path -match '^(dotnet\.exe|dnx\.cmd|(LICENSE|ThirdPartyNotices)\.txt|shared\\eula\.(rtf|txt)|host\\fxr\\[^\\]+\\hostfxr\.dll)$|^(shared\\Microsoft\.[^\\]+|swidtag|sdk|sdk-manifests|packs|templates|template-packs|metadata|library-packs)\\'
+        }
+        'Python' {
+            if ($Path -match '^Lib\\site-packages\\(.+)$') {
+                # Any other package here is a library the app brought along.
+                return $Matches[1] -match '^(README\.txt|distutils-precedence\.pth)$|^(pip|setuptools|wheel|pkg_resources|_distutils_hack|__pycache__)(-[^\\]+)?\\'
+            }
+            if ($Path -match '^(DLLs|Doc|include|Lib|libs|tcl|Tools)\\') { return $true }
+            if ($Path -match '^python3\d*\._pth$') {
+                # An embedded Python finds the app's modules through this file.
+                $extra = @(Get-Content -LiteralPath $FullName -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Trim() -and $_.Trim() -notmatch '^(#.*|\.|import site|python3\d*\.zip|DLLs|Lib|Lib\\site-packages)$' })
+                return $extra.Count -eq 0
+            }
+            return $Path -match "^$crt" -or
+                $Path -match '^(pythonw?\.exe|python3?\d*\.(dll|zip|cat|pdb)|(LICENSE|NEWS|README)(\.txt)?|(libcrypto|libssl|libffi)[^\\]*\.dll|(sqlite3|tcl86t|tk86t|zlib1)\.dll|Scripts\\(pip|easy_install|wheel)[^\\]*\.exe)$' -or
+                $Path -match '^(_(asyncio|bz2|ctypes|decimal|elementtree|hashlib|interp\w+|lzma|msi|multiprocessing|overlapped|queue|remote_debugging|socket|sqlite3|ssl|tkinter|uuid|wmi|zoneinfo|zstd)|pyexpat|select|unicodedata|winsound)\.pyd$'
+        }
+        'Java' {
+            $rel = $Path -replace '^jre\\', ''       # a JDK 8 holds its JRE in jre\
+            if ($rel -eq 'release') {
+                # A jlink image can hold the app's own modules in lib\modules.
+                $modules = [regex]::Match([string](Get-Content -LiteralPath $FullName -Raw -ErrorAction SilentlyContinue), '(?m)^MODULES="([^"]*)"').Groups[1].Value
+                return -not @($modules -split '\s+' | Where-Object { $_ -and $_ -notmatch '^(java|javafx|jdk|oracle|openj9)\.' }).Count
+            }
+            if ($rel -match '^((COPYRIGHT|LICENSE|README|NOTICE|ASSEMBLY_EXCEPTION|ADDITIONAL_LICENSE_INFO|THIRDPARTYLICENSEREADME[^\\]*|Welcome)(\.(txt|html|md))?|(javafx-)?src\.zip)$') { return $true }
+            if ($rel -match '^(legal\\.+|include\\.+\.h|jmods\\[^\\]+\.jmod|lib\\deploy\\ffjcext\.zip|lib\\src\.zip)$') { return $true }
+            if ($rel -match '^(bin|lib)\\.+\.(exe|dll)$') {
+                # Java's own programs and DLLs name the same product as java.exe.
+                return ((Split-Path -Path $rel -Leaf) -match "^$crt") -or
+                    ([string][Diagnostics.FileVersionInfo]::GetVersionInfo($FullName).ProductName -eq $JavaProduct)
+            }
+            if ($rel -match '^bin\\') { return $rel -match '^bin\\([^\\]+\\)?(classes[^\\]*\.jsa|Xusage\.txt|[^\\]+\.(pdb|map|diz))$' }
+            if ($rel -match '^lib\\.+\.jar$') {
+                return $rel -match '^lib\\(alt-rt|ant-javafx|charsets|deploy|dt|javafx-mx|javaws|jce|jconsole|jfr|jfxswt|jrt-fs|jsse|management-agent|packager|plugin|resources|rt|sa-jdi|sunrsasign|tools)\.jar$' -or
+                    $rel -match '^lib\\ext\\(access-bridge(-32|-64)?|cldrdata|dnsns|jaccess|jfxrt|localedata|nashorn|openjsse|sunec|sunjce_provider|sunmscapi|sunpkcs11|zipfs)\.jar$' -or
+                    $rel -match '^lib\\security\\(policy\\(un)?limited\\)?(US_export|local)_policy\.jar$'
+            }
+            # Settings, fonts, time zones, certificates; files without an extension (modules, classlist, cacerts).
+            return $rel -match '^(lib|conf)\\([^\\]+\\)*([^\\.]+|[^\\]+\.(access|bfc|cfg|certs|conf|dat|data|dir|gif|html|ico|idl|ja|jfc|jsa|lib|libraries|otf|pf|png|policy|properties|security|src|sym|template|ttf|txt))$'
+        }
+    }
+    return $false
+}
 
 function Get-MsixBundledRuntime {
     <#
@@ -1936,6 +1971,13 @@ function Get-MsixBundledRuntime {
           DotNet - hostfxr.dll (a privately deployed .NET host).
           Python - python3*.dll next to a python.exe.
 
+        CanAutoFix is $true only when the runtime folder holds nothing but the
+        runtime, because deduplication deletes that whole folder. It is $false,
+        with the reason in Blocker, for a self-contained .NET app (the runtime
+        and the app share one folder), for a runtime that is the package root,
+        for one that holds the program an Application starts, and for one with
+        other files in it (OtherFiles lists the first ten).
+
     .PARAMETER PackagePath
         The .msix file to inspect.
 
@@ -1943,8 +1985,8 @@ function Get-MsixBundledRuntime {
         Optional already-unpacked workspace to reuse (analysis pipelines).
 
     .OUTPUTS
-        [pscustomobject[]] with Kind, RuntimeRoot (package-relative), Evidence,
-        SizeMB, CanAutoFix.
+        [pscustomobject[]] with Kind, RuntimeRoot (package-relative, '.' for
+        the package root), Evidence, SizeMB, CanAutoFix, Blocker, OtherFiles.
     .EXAMPLE
         # Is this app hauling its own Java?
         Get-MsixBundledRuntime -PackagePath app.msix
@@ -1960,52 +2002,66 @@ function Get-MsixBundledRuntime {
     $ws = _MsixResolveScanWorkspace -PackagePath $PackagePath -WorkspacePath $WorkspacePath -Label 'runtimes'
     $workspace = (Get-Item -LiteralPath $ws.Path).FullName
     try {
-        $results = [System.Collections.Generic.List[object]]::new()
-        $seenRoots = @{}
+        $payload = @(Get-ChildItem -LiteralPath $workspace -Recurse -File -ErrorAction SilentlyContinue)
 
-        function script:_AddRuntime {
-            param([string]$Kind, [string]$RootFull, [string]$Evidence)
-            $rootRel = $RootFull.Substring($workspace.Length + 1)
-            $dedupeKey = "$Kind|$rootRel"
-            if ($seenRoots[$dedupeKey]) { return }
-            $seenRoots[$dedupeKey] = $true
-            $size = [math]::Round((@(Get-ChildItem -LiteralPath $RootFull -Recurse -File -ErrorAction SilentlyContinue) |
-                Measure-Object -Property Length -Sum).Sum / 1MB, 1)
-            $results.Add([pscustomobject]@{
-                Kind        = $Kind
-                RuntimeRoot = $rootRel
-                Evidence    = $Evidence
-                SizeMB      = $size
-                CanAutoFix  = $true
-            })
+        # The programs the package starts, behind a PSF launcher too.
+        $programs = @()
+        $manifestPath = Join-Path -Path $workspace -ChildPath 'AppxManifest.xml'
+        if (Test-Path -LiteralPath $manifestPath) {
+            [xml]$manifest = Get-MsixManifest -Path $manifestPath
+            $programs = @($manifest.SelectNodes("/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']") |
+                ForEach-Object { _MsixGetApplicationProgram -Workspace $workspace -Application $_ } |
+                Where-Object { $_ })
         }
 
-        foreach ($file in (Get-ChildItem -LiteralPath $workspace -Recurse -File -ErrorAction SilentlyContinue)) {
-            $name = $file.Name.ToLowerInvariant()
-            if ($name -eq 'java.exe' -and (Split-Path -Path $file.DirectoryName -Leaf) -eq 'bin') {
-                $root = Split-Path -Path $file.DirectoryName -Parent
-                _AddRuntime -Kind 'Java' -RootFull $root -Evidence $file.FullName.Substring($workspace.Length + 1)
+        $seenRoots = @{}
+        $results = foreach ($file in $payload) {
+            $kind = $null
+            $root = $file.DirectoryName
+            $blocker = $null
+            if ($file.Name -eq 'java.exe' -and (Split-Path -Path $root -Leaf) -eq 'bin') {
+                $kind = 'Java'
+                $root = Split-Path -Path $root -Parent
             }
-            elseif ($name -eq 'hostfxr.dll') {
-                # host\fxr\<ver>\hostfxr.dll (private deploy) or next to the app.
-                $root = $file.DirectoryName
-                $parent = Split-Path -Path $root -Parent
-                if ($parent -and (Split-Path -Path $parent -Leaf) -eq 'fxr') {
-                    $root = Split-Path -Path (Split-Path -Path $parent -Parent) -Parent
-                    if (-not $root -or $root.Length -le $workspace.Length) { $root = $file.DirectoryName }
-                }
-                _AddRuntime -Kind 'DotNet' -RootFull $root -Evidence $file.FullName.Substring($workspace.Length + 1)
+            elseif ($file.Name -eq 'hostfxr.dll') {
+                $kind = 'DotNet'
+                # host\fxr\<ver>\hostfxr.dll (a private .NET installation) or next to the app.
+                if ($root -match '^(.+)\\host\\fxr\\[^\\]+$') { $root = $Matches[1] }
+                else { $blocker = 'this is a self-contained .NET app: the app and the runtime share one folder.' }
             }
-            elseif ($name -match '^python3\d*\.dll$') {
-                $hasExe = Test-Path -LiteralPath (Join-Path -Path $file.DirectoryName -ChildPath 'python.exe')
-                if ($hasExe) {
-                    _AddRuntime -Kind 'Python' -RootFull $file.DirectoryName -Evidence $file.FullName.Substring($workspace.Length + 1)
-                }
+            elseif ($file.Name -match '^python3\d*\.dll$' -and (Test-Path -LiteralPath (Join-Path -Path $root -ChildPath 'python.exe'))) {
+                $kind = 'Python'
+            }
+            if (-not $kind -or $seenRoots["$kind|$root"]) { continue }
+            $seenRoots["$kind|$root"] = $true
+
+            $isPackageRoot = $root.Length -le $workspace.Length
+            $rootRel = if ($isPackageRoot) { '.' } else { $root.Substring($workspace.Length + 1) }
+            $content = @($payload | Where-Object { $isPackageRoot -or $_.FullName.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) })
+            $other = @()
+            if (-not $blocker) {
+                $started = @($programs | Where-Object { $isPackageRoot -or $_.StartsWith("$rootRel\", [StringComparison]::OrdinalIgnoreCase) })
+                $javaProduct = if ($kind -eq 'Java') { [string][Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName).ProductName }
+                $other = @($content | Where-Object {
+                    -not (_MsixTestRuntimeFile -Kind $kind -Path $_.FullName.Substring($root.Length + 1) -FullName $_.FullName -JavaProduct $javaProduct)
+                } | ForEach-Object { $_.FullName.Substring($workspace.Length + 1) })
+                if ($isPackageRoot) { $blocker = 'the runtime sits in the package root.' }
+                elseif ($started)   { $blocker = "the app starts '$($started[0])', which is in the runtime folder." }
+                elseif ($other)     { $blocker = "the folder also holds $($other.Count) file(s) that are not part of the runtime, such as '$($other[0])'." }
+            }
+            [pscustomobject]@{
+                Kind        = $kind
+                RuntimeRoot = $rootRel
+                Evidence    = $file.FullName.Substring($workspace.Length + 1)
+                SizeMB      = [math]::Round(($content | Measure-Object -Property Length -Sum).Sum / 1MB, 1)
+                CanAutoFix  = -not $blocker
+                Blocker     = $blocker
+                OtherFiles  = @($other | Select-Object -First 10)
             }
         }
         return @($results)
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 

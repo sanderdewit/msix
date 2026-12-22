@@ -56,7 +56,7 @@ function Get-MsixFontCandidate {
                 }
             }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -113,7 +113,7 @@ function Get-MsixDesktopShortcutCandidate {
                 }
             }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 
@@ -205,7 +205,7 @@ function Remove-MsixDesktopShortcut {
             $summary = @{ Removed = $removed }
             if ($strip.ManifestChanges.Count) { $summary['ManifestElementsRemoved'] = @($strip.ManifestChanges) }
             $summary
-        }.GetNewClosure()
+        }
 }
 
 #endregion
@@ -279,12 +279,29 @@ function Get-MsixCapabilityHint {
             }
         return @($hits) | Sort-Object -Unique
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
 
 #region Nested package detection ---------------------------------------------
+
+function _MsixTestShellExtensionPackage {
+    # Whether a package file is one that Import-MsixSparseShellExtension is made
+    # for: a single package (not a bundle, framework or resource package) that
+    # declares a COM server or an Explorer context menu.
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Path)
+    if ([IO.Path]::GetExtension($Path) -notin '.msix', '.appx') { return $false }
+    try {
+        [xml]$manifest = Get-MsixManifest -Path $Path
+    } catch {
+        Write-MsixLog -Level Debug -Message "Nested package '$Path' has no readable manifest: $($_.Exception.Message)"
+        return $false
+    }
+    if ($manifest.SelectSingleNode("/*/*[local-name()='Properties']/*[(local-name()='Framework' or local-name()='ResourcePackage') and normalize-space()='true']")) { return $false }
+    return [bool]$manifest.SelectSingleNode("//*[local-name()='Extension' and (@Category='windows.comServer' or @Category='windows.fileExplorerContextMenus' or @Category='windows.fileExplorerClassicContextMenuHandler')]")
+}
 
 function Get-MsixNestedPackageCandidate {
     <#
@@ -293,19 +310,23 @@ function Get-MsixNestedPackageCandidate {
 
     .DESCRIPTION
         Nested installer packages baked in by the original installer cannot be
-        installed from within an MSIX container. This is a detection-only helper;
-        there is no automated fix — nested packages require a different deployment
-        strategy (side-loading, startScript wrapper, or Intune / SCCM staging).
+        installed from within an MSIX container. This is a detection-only helper.
+        A nested package that only registers a shell extension (CanMerge) can be
+        merged into the outer package with Import-MsixSparseShellExtension, which
+        AutoFix does. The others, such as a bundle or a framework package, need a
+        different deployment strategy (side-loading, startScript wrapper, or
+        Intune / SCCM staging).
 
     .PARAMETER PackagePath
         The .msix to scan (read-only).
 
     .EXAMPLE
-        # Surface any nested installer packages — there is no auto-fix
+        # Surface any nested installer packages
         Get-MsixNestedPackageCandidate -PackagePath app.msix
 
     .OUTPUTS
-        [pscustomobject] one per nested package: Name, Path (package-relative), SizeBytes
+        [pscustomobject] one per nested package: Name, Path (package-relative),
+        SizeBytes, CanMerge
     #>
     [CmdletBinding()]
     param(
@@ -324,10 +345,11 @@ function Get-MsixNestedPackageCandidate {
                     Name      = $_.Name
                     Path      = $_.FullName.Substring($workspace.Length + 1)
                     SizeBytes = $_.Length
+                    CanMerge  = _MsixTestShellExtensionPackage -Path $_.FullName
                 }
             }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 #endregion
@@ -471,7 +493,7 @@ function Get-MsixPluginExtensionPoint {
                 }
         }
     } finally {
-        if ($ws.Owned) { Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ws.Owned) { _MsixRemoveScratch -Path $workspace }
     }
 }
 

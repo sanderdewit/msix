@@ -11,6 +11,15 @@
 #                                per-cmdlet changes.
 # =============================================================================
 
+function _MsixGetBundleVersion {
+    # The version of an unbundled .msixbundle, from the metadata MakeAppx
+    # leaves next to the packages.
+    [OutputType([version])]
+    param([Parameter(Mandatory)] [string]$Folder)
+    [xml]$bundle = Get-MsixManifest -Path (Join-Path -Path $Folder -ChildPath 'AppxMetadata\AppxBundleManifest.xml')
+    return [version]$bundle.DocumentElement.SelectSingleNode("*[local-name()='Identity']/@Version").Value
+}
+
 function Get-MsixBundleInfo {
     <#
     .SYNOPSIS
@@ -55,7 +64,7 @@ function Get-MsixBundleInfo {
             }
         }
     } finally {
-        if (Test-Path -LiteralPath $ws) { Remove-Item -LiteralPath $ws -Recurse -Force -ErrorAction SilentlyContinue }
+        _MsixRemoveScratch -Path $ws
     }
 }
 
@@ -121,7 +130,8 @@ function New-MsixBundle {
         The .msixbundle to write.
 
     .PARAMETER BundleVersion
-        Optional bundle version (defaults to the inner packages' version).
+        Optional bundle version. By default MakeAppx makes one from the
+        current date and time.
 
     .PARAMETER SkipSigning
         Skip the signing pass. Alias: -NoSign.
@@ -180,8 +190,7 @@ function New-MsixBundle {
         Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx bundle'
 
         if (-not $SkipSigning) {
-            if ($Pfx) { Invoke-MsixSigning -PackagePath $OutputPath -Pfx $Pfx -PfxPassword $PfxPassword }
-            else      { Invoke-MsixSigning -PackagePath $OutputPath }
+            _MsixSignPackage -PackagePath $OutputPath -Pfx $Pfx -PfxPassword $PfxPassword
         }
 
         $count = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -in '.msix', '.appx' }).Count
@@ -192,7 +201,7 @@ function New-MsixBundle {
         }
     } finally {
         if ($staging -and (Test-Path -LiteralPath $staging)) {
-            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+            _MsixRemoveScratch -Path $staging
         }
     }
 }
@@ -217,6 +226,10 @@ function Invoke-MsixBundleOperation {
         The original bundle is only replaced after the rebundle (and signing,
         unless -SkipSigning) succeeded.
 
+        The bundle keeps its version. When the operation raises the version of
+        the packages above it, the bundle gets that version. Windows compares
+        the versions of the packages, not of the bundle, to see an update.
+
     .PARAMETER BundlePath
         The .msixbundle to operate on.
 
@@ -231,6 +244,9 @@ function Invoke-MsixBundleOperation {
 
     .PARAMETER IncludeResourcePackages
         Also run the operation against resource (.appx language) packages.
+
+    .PARAMETER BundleVersion
+        Version for the resulting bundle, instead of the one it has.
 
     .PARAMETER OutputPath
         Write the resulting bundle here instead of overwriting -BundlePath.
@@ -269,6 +285,8 @@ function Invoke-MsixBundleOperation {
         [ValidateSet('x86', 'x64', 'arm', 'arm64', 'neutral')]
         [string[]]$Architecture,
         [switch]$IncludeResourcePackages,
+        [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
+        [string]$BundleVersion,
         [string]$OutputPath,
         [Alias('NoSign')]
         [switch]$SkipSigning,
@@ -288,6 +306,9 @@ function Invoke-MsixBundleOperation {
         # rebundle needs a clean staging dir with only the packages.
         $stage = Join-Path -Path $ws -ChildPath 'rebundle'
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+        $newVersion = _MsixGetBundleVersion -Folder $ws
+        $raised = [version]'0.0.0.0'     # highest version an operation gave a package
 
         $processed = 0
         $passed = 0
@@ -313,6 +334,9 @@ function Invoke-MsixBundleOperation {
                 Write-MsixLog -Level Info -Message "Bundle operation: $([IO.Path]::GetFileName($pkg)) ($arch)"
                 & $boundOp $pkg
                 $processed++
+                [xml]$after = Get-MsixManifest -Path $pkg
+                $version = [version]$after.Package.Identity.Version
+                if ($version -gt [version]$identity.Version -and $version -gt $raised) { $raised = $version }
             } else {
                 $passed++
             }
@@ -328,14 +352,21 @@ function Invoke-MsixBundleOperation {
             }
         }
 
+        # Without /bv MakeAppx makes a version from today's date, which is
+        # higher than that of any later bundle of the vendor.
+        if ($BundleVersion) {
+            $newVersion = [version]$BundleVersion
+        } elseif ($raised -gt $newVersion) {
+            $newVersion = $raised
+        }
+
         # Rebundle to scratch, sign, then atomically replace the target.
         $toolsRoot = Get-MsixToolsRoot
-        $r = Invoke-MsixProcess -FilePath (_MsixToolPath -Name 'MakeAppx.exe' -Root $toolsRoot) -ArgumentList @('bundle', '/d', $stage, '/p', $scratch, '/o')
+        $r = Invoke-MsixProcess -FilePath (_MsixToolPath -Name 'MakeAppx.exe' -Root $toolsRoot) -ArgumentList @('bundle', '/d', $stage, '/p', $scratch, '/bv', $newVersion.ToString(4), '/o')
         Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx bundle (rebundle)'
 
         if (-not $SkipSigning) {
-            if ($Pfx) { Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword }
-            else      { Invoke-MsixSigning -PackagePath $scratch }
+            _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
         }
 
         Move-Item -LiteralPath $scratch -Destination $target -Force
@@ -346,7 +377,7 @@ function Invoke-MsixBundleOperation {
             PackagesPassedThrough = $passed
         }
     } finally {
-        if (Test-Path -LiteralPath $ws)      { Remove-Item -LiteralPath $ws -Recurse -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+        _MsixRemoveScratch -Path $ws
+        _MsixRemoveScratch -Path $scratch
     }
 }

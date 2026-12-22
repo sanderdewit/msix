@@ -58,10 +58,11 @@ function Add-MsixDiagnosticTrace {
         Do not sign the resulting package.
 
     .PARAMETER Pfx
-        Signing certificate. Omit for /a (auto store).
+        Signing certificate file. Omit to sign with the publisher's certificate
+        from the certificate store.
 
     .PARAMETER PfxPassword
-        Signing certificate. Omit for /a (auto store).
+        SecureString password of the -Pfx file.
         .EXAMPLE
         # Inject the PSF TraceFixup so DebugView shows API-level traces
         Add-MsixDiagnosticTrace -PackagePath app.msix -SkipSigning
@@ -148,8 +149,9 @@ function Invoke-MsixProcMonCapture {
         Requires Sysinternals Process Monitor on PATH or at C:\PSF\ProcessMonitor.
         See https://learn.microsoft.com/sysinternals/downloads/procmon
         .EXAMPLE
-        # Capture a ProcMon trace while exercising the app
-        $pml = Invoke-MsixProcMonCapture -ScriptBlock { Start-Process notepad -Wait }
+        # Start the installed app and record its failures for a minute
+        $pml = Invoke-MsixProcMonCapture -PackageFamilyName 'Contoso.App_8wekyb3d8bbwe' `
+            -AppId 'App' -DurationSeconds 60
 
     #>
     [CmdletBinding()]
@@ -184,20 +186,27 @@ function Invoke-MsixProcMonCapture {
     $procmonArgs = @('/AcceptEula', '/Quiet', '/Minimized', '/BackingFile', "`"$OutputPml`"")
     Start-Process -FilePath $procmon -ArgumentList $procmonArgs -WindowStyle Minimized
 
-    # Allow procmon to start
-    Start-Sleep -Seconds 2
+    try {
+        # Wait until it records: an app that fails at its start can be gone
+        # within a second. The limit keeps an unattended run from hanging when
+        # Process Monitor does not start.
+        Start-Process -FilePath $procmon -ArgumentList @('/AcceptEula', '/WaitForIdle') -PassThru |
+            Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
 
-    Write-MsixLog -Level Info -Message "Launching $PackageFamilyName!$AppId"
-    Invoke-CommandInDesktopPackage -PackageFamilyName $PackageFamilyName `
-                                   -AppId $AppId `
-                                   -Command 'cmd.exe' `
-                                   -PreventBreakaway `
-                                   -ErrorAction SilentlyContinue
-
-    Start-Sleep -Seconds $DurationSeconds
-
-    Write-MsixLog -Level Info -Message "Stopping Process Monitor capture"
-    Start-Process -FilePath $procmon -ArgumentList @('/Terminate') -Wait
+        # The app itself, as the Start menu starts it. This used to run cmd.exe
+        # with Invoke-CommandInDesktopPackage, so the capture never saw the app.
+        $aumid = "$PackageFamilyName!$AppId"
+        Write-MsixLog -Level Info -Message "Launching $aumid"
+        try {
+            Start-Process -FilePath "shell:AppsFolder\$aumid" -ErrorAction Stop
+        } catch {
+            throw "Cannot start '$aumid'. Check that the package is installed for this user. $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds $DurationSeconds
+    } finally {
+        Write-MsixLog -Level Info -Message "Stopping Process Monitor capture"
+        Start-Process -FilePath $procmon -ArgumentList @('/Terminate') -Wait
+    }
 
     if (-not (Test-Path -LiteralPath $OutputPml)) {
         throw "Procmon capture failed; PML not created: $OutputPml"
@@ -237,7 +246,9 @@ function Get-MsixProcMonFailure {
     $csv = [System.IO.Path]::ChangeExtension($PmlPath, '.csv')
     Write-MsixLog -Level Info -Message "Converting PML -> CSV: $csv"
 
-    $null = Invoke-MsixProcess -FilePath $procmon -ArgumentList @('/OpenLog', $PmlPath, '/SaveAs', $csv, '/SaveApplyFilter', '/Quiet', '/Terminate')
+    # Process Monitor ends by itself after the export. With /Terminate on this
+    # command line it ends before the export, and there never was a CSV.
+    $null = Invoke-MsixProcess -FilePath $procmon -ArgumentList @('/AcceptEula', '/OpenLog', $PmlPath, '/SaveAs', $csv, '/SaveApplyFilter', '/Quiet')
     if (-not (Test-Path -LiteralPath $csv)) {
         throw "Procmon failed to export CSV from $PmlPath"
     }
@@ -321,7 +332,7 @@ function Get-MsixStaticAnalysis {
         # edge cases when the manifest has a single Application element (shorthand returns a scalar;
         # -match on a scalar yields $true/$false whose .Count is always 1, creating false positives).
         # Also require config.json to be present — PsfLauncher without config.json is not valid PSF.
-        $psfApps = @($apps | Where-Object { $_.GetAttribute('Executable') -match 'PsfLauncher' })
+        $psfApps = @($apps | Where-Object { _MsixTestPsfLauncherPath -Path $_.GetAttribute('Executable') })
         $hasPsf  = $psfApps.Count -gt 0
         if ($hasPsf) {
             $cfgJson = @(Get-ChildItem -LiteralPath $workspace -Recurse -Filter 'config.json' -ErrorAction SilentlyContinue)
@@ -487,7 +498,7 @@ function Get-MsixStaticAnalysis {
         return $findings
 
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
     }
 }
 
@@ -579,6 +590,14 @@ function Get-MsixCompatibilityReport {
     }
 
     # Synthesise manifest-only alternatives
+    $hasFsVirt = $false
+    $hasRegVirt = $false
+    if (@($allFindings | Where-Object Category -in 'FileRedirectionFixup', 'RegLegacyFixups').Count) {
+        [xml]$manifest = Get-MsixManifest -Path $PackagePath
+        $declared = "/*/*[local-name()='Properties']/*[namespace-uri()='$(Get-MsixManifestNamespaceUri -Prefix 'desktop6')' and local-name()='{0}']"
+        $hasFsVirt  = [bool]$manifest.SelectSingleNode(($declared -f 'FileSystemWriteVirtualization'))
+        $hasRegVirt = [bool]$manifest.SelectSingleNode(($declared -f 'RegistryWriteVirtualization'))
+    }
     $manifestAlternatives = @()
     foreach ($f in $allFindings) {
         switch ($f.Category) {
@@ -603,11 +622,17 @@ function Get-MsixCompatibilityReport {
         }
     }
 
+    # Not 'Select-Object -Unique': to that, any two hashtables are equal, and so
+    # are any two objects of one type, so only the first suggestion was left.
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $suggested = @($suggested | Where-Object { $seen.Add((_MsixGetNodeText -Value (_MsixConvertToNode -Value $_))) })
+    $manifestAlternatives = @($manifestAlternatives | Where-Object { $seen.Add($_.Cmdlet) })
+
     $report = [pscustomobject]@{
         PackagePath            = $PackagePath
         Findings               = $allFindings
-        SuggestedFixups        = ($suggested | Select-Object -Unique)
-        SuggestedManifestFixes = ($manifestAlternatives | Select-Object -Unique)
+        SuggestedFixups        = $suggested
+        SuggestedManifestFixes = $manifestAlternatives
         ProcMonLog             = $PmlPath
         RecommendedCommands    = $null
     }

@@ -245,6 +245,22 @@ function ConvertFrom-MsixAcceleratorYaml {
 }
 
 
+function _MsixConvertAcceleratorSwitch {
+    # The parser returns every value as text, but PSF stops at a switch that is
+    # not a JSON true or false. An environment variable has only text.
+    param([AllowNull()] [object]$Node)
+    if ($Node -is [System.Collections.IDictionary]) {
+        foreach ($key in @($Node.PSBase.Keys)) {
+            if ($Node[$key] -is [string]) {
+                if ($Node[$key] -in 'true', 'false' -and $key -notin 'useregistry', 'value') { $Node[$key] = $Node[$key] -eq 'true' }
+            } else { _MsixConvertAcceleratorSwitch -Node $Node[$key] }
+        }
+    } elseif ($Node -is [array]) {
+        foreach ($item in $Node) { _MsixConvertAcceleratorSwitch -Node $item }
+    }
+}
+
+
 function Import-MsixAccelerator {
     <#
     .SYNOPSIS
@@ -253,9 +269,8 @@ function Import-MsixAccelerator {
 
     .DESCRIPTION
         Parses an Accelerator YAML file via ConvertFrom-MsixYamlAccelerator,
-        then translates the recipe into the module's PSF builder shapes:
-        FileRedirectionFixup, RegLegacyFixups, EnvVarFixup configs, plus
-        any per-app arguments / working directory. The resulting object
+        then collects its PSF fixups, with their settings as the recipe has
+        them, plus any per-app arguments / working directory. The resulting object
         feeds Invoke-MsixAccelerator (or can be inspected and applied
         manually).
 
@@ -331,24 +346,15 @@ function Import-MsixAccelerator {
                     }
                     foreach ($proc in @($cfg.processes)) {
                         foreach ($f in @($proc.fixups)) {
-                            $dll = ($f.dll -replace '\d+\.dll$', '.dll')
-                            if ($dll -eq 'FileRedirectionFixup.dll' -and $f.config.redirectedPaths.packageRelative) {
-                                foreach ($pr in @($f.config.redirectedPaths.packageRelative)) {
-                                    $report.SuggestedFixups += New-MsixPsfFileRedirectionConfig `
-                                        -Base $pr.base -Patterns @($pr.patterns)
-                                }
+                            if (-not $f.dll) { continue }
+                            # The recipe has the settings in PSF's own form, so
+                            # they go to config.json as they are.
+                            $fixup = @{ dll = (_MsixGetPsfFixupBaseName -Dll $f.dll) + '.dll' }
+                            if ($f.config) {
+                                _MsixConvertAcceleratorSwitch -Node $f.config
+                                $fixup['config'] = $f.config
                             }
-                            elseif ($dll -eq 'RegLegacyFixups.dll' -and $f.config.remediation) {
-                                foreach ($rem in @($f.config.remediation)) {
-                                    $report.SuggestedFixups += New-MsixPsfRegLegacyConfig `
-                                        -Hive $rem.hive -Access $rem.access -Patterns @($rem.patterns)
-                                }
-                            }
-                            elseif ($dll -eq 'EnvVarFixup.dll' -and $f.config.envVars) {
-                                $h = @{}
-                                foreach ($k in $f.config.envVars.Keys) { $h[$k] = $f.config.envVars[$k] }
-                                $report.SuggestedFixups += New-MsixPsfEnvVarConfig -Variables $h
-                            }
+                            $report.SuggestedFixups += $fixup
                         }
                     }
                 }

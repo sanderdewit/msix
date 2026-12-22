@@ -368,7 +368,7 @@ Test-MsixIsolation -PackagePath app-isolated.msix
 Test-MsixIsolation -PackageFamilyName 'MyApp_abc123def'    # or -ProcessId <pid>
 
 # Which capabilities does the app need? Trace it, then map the denials:
-$pml = Invoke-MsixProcMonCapture -ScriptBlock { <# drive the app #> }
+$pml = Invoke-MsixProcMonCapture -PackageFamilyName 'MyApp_abc123def' -AppId 'App' -DurationSeconds 60
 Get-MsixProcMonFailure -PmlPath $pml | Get-MsixIsolationAdvice -Mode AppSilo
 ```
 

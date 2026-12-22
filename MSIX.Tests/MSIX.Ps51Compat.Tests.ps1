@@ -6,26 +6,29 @@
     # (including the ones documenting these very fixes) and the '.EXAMPLE' blocks
     # inside comment-based help, which are guidance for the user, not module
     # behaviour. Tokenising and dropping Comment tokens removes both classes.
+    # Read once for all tests: parsing every file takes a while.
+    $script:CodeLines = foreach ($file in Get-ChildItem -Path $script:ModuleRoot -Filter 'MSIX.*.ps1') {
+        $tokens = $null; $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile(
+                    $file.FullName, [ref]$tokens, [ref]$errors)
+        # NewLine must be excluded too: the newline token terminating a
+        # comment line starts on that same line, so filtering only
+        # 'Comment' still marks every comment line as code.
+        $numbers = New-Object 'System.Collections.Generic.SortedSet[int]'
+        foreach ($token in $tokens) {
+            if ($token.Kind -notin 'Comment', 'NewLine', 'EndOfInput') { [void]$numbers.Add($token.Extent.StartLineNumber) }
+        }
+        $lines = [IO.File]::ReadAllLines($file.FullName)
+        foreach ($number in $numbers) { [pscustomobject]@{ At = "$($file.Name):$number"; Text = $lines[$number - 1].Trim() } }
+    }
+
     function script:Find-MsixCodeMatch {
         param([Parameter(Mandatory)][string[]]$Pattern)
-        Get-ChildItem -Path $script:ModuleRoot -Filter 'MSIX.*.ps1' |
-            Where-Object { $_.Name -notmatch '\.Tests\.ps1$' } |
-            ForEach-Object {
-                $file   = $_
-                $tokens = $null; $errors = $null
-                $null = [System.Management.Automation.Language.Parser]::ParseFile(
-                            $file.FullName, [ref]$tokens, [ref]$errors)
-                # NewLine must be excluded too: the newline token terminating a
-                # comment line starts on that same line, so filtering only
-                # 'Comment' still marks every comment line as code.
-                $codeLines = @($tokens |
-                    Where-Object { $_.Kind -notin @('Comment', 'NewLine', 'EndOfInput') } |
-                    ForEach-Object { $_.Extent.StartLineNumber }) |
-                    Sort-Object -Unique
-                Select-String -LiteralPath $file.FullName -Pattern $Pattern |
-                    Where-Object { $codeLines -contains $_.LineNumber } |
-                    ForEach-Object { "{0}:{1}: {2}" -f $file.Name, $_.LineNumber, $_.Line.Trim() }
+        foreach ($line in $script:CodeLines) {
+            foreach ($one in $Pattern) {
+                if ($line.Text -match $one) { "$($line.At): $($line.Text)"; break }
             }
+        }
     }
 }
 
@@ -43,6 +46,12 @@
 # =============================================================================
 
 Describe 'PowerShell 5.1 source compatibility' -Tag 'Compat' {
+
+    It 'finds code, and no comments' {
+        # Otherwise the tests below pass because they look at nothing.
+        @(Find-MsixCodeMatch -Pattern '^function _MsixWriteUtf8\b').Count | Should -Be 1
+        Find-MsixCodeMatch -Pattern '^#' | Should -BeNullOrEmpty
+    }
 
     It 'no module .ps1 uses the PS7-only ErrorMessage validation-attribute argument' {
         $offenders = Find-MsixCodeMatch -Pattern 'ErrorMessage\s*='
@@ -65,6 +74,14 @@ Describe 'PowerShell 5.1 source compatibility' -Tag 'Compat' {
     It 'no module .ps1 uses Get-PfxCertificate -Password (added in PS 6)' {
         $offenders = Find-MsixCodeMatch -Pattern 'Get-PfxCertificate[^\r\n]*-Password'
         $offenders | Should -BeNullOrEmpty
+    }
+
+    It 'no module .ps1 uses GetNewClosure()' {
+        # On 5.1 GetNewClosure() copies every parameter with its validation, and
+        # an unset [ValidateSet] or [ValidatePattern] parameter is not valid. So
+        # Add-MsixCapability without -Namespace threw on 5.1 only. A -Mutator
+        # block does not need it: it reads the variables of the calling function.
+        Find-MsixCodeMatch -Pattern 'GetNewClosure' | Should -BeNullOrEmpty
     }
 
     It 'writes no file with the edition-dependent "-Encoding utf8"' {

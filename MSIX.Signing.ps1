@@ -8,8 +8,9 @@
     .DESCRIPTION
         Backends:
 
-          SignTool       (default) — local signtool.exe, optional PFX or
-                                       /a auto-store selection. Suitable for
+          SignTool       (default) — local signtool.exe, with a PFX or
+                                       the publisher's certificate from the
+                                       certificate store. Suitable for
                                        dev / sandbox / self-signed flows.
                                        WARNING: when -Pfx + -PfxPassword is
                                        used, the password is passed on the
@@ -39,7 +40,8 @@
 
     .PARAMETER Pfx
         (SignTool only.) Path to a PFX certificate file. Omit to use the
-        machine cert store with /a.
+        certificate in the certificate store (CurrentUser\My, then
+        LocalMachine\My) that has the package's Publisher as its subject.
 
     .PARAMETER PfxPassword
         (SignTool only, required when -Pfx is specified.) SecureString password
@@ -104,7 +106,7 @@
         Invoke-MsixSigning -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 
     .EXAMPLE
-        # Machine store (no PFX)
+        # The publisher's certificate from the certificate store (no PFX)
         Invoke-MsixSigning -PackagePath app.msix
 
     .EXAMPLE
@@ -215,8 +217,8 @@
                     [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
                 }
             } else {
-                @('sign', '/v', '/tr', $TimestampUrl, '/td', 'sha256', '/fd', 'sha256',
-                  '/a', $fileinfo.FullName)
+                @('sign', '/v', '/tr', $TimestampUrl, '/td', 'sha256', '/fd', 'sha256') +
+                    @(_MsixGetStoreSigningArgument -PackagePath $PackagePath) + $fileinfo.FullName
             }
 
             if ($PSCmdlet.ShouldProcess($fileinfo.FullName, 'Sign with signtool')) {
@@ -275,7 +277,7 @@
                     }
                 }
             } finally {
-                Remove-Item -LiteralPath $metadataPath -Force -ErrorAction SilentlyContinue
+                _MsixRemoveScratch -Path $metadataPath
             }
         }
 
@@ -443,6 +445,102 @@
             }
         }
     }
+}
+
+function _MsixGetPackagePublisher {
+    # The Publisher in the manifest of a package or a bundle. Nothing for a file
+    # that is neither.
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [string]$PackagePath)
+    $file = Get-Item -LiteralPath $PackagePath -ErrorAction SilentlyContinue
+    if (-not $file) { return }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($file.FullName)
+        $entry = $zip.GetEntry('AppxManifest.xml')
+        if (-not $entry) { $entry = $zip.GetEntry('AppxMetadata/AppxBundleManifest.xml') }
+        if (-not $entry) { return }
+        $reader = [System.IO.StreamReader]::new($entry.Open())
+        try { $manifest = _MsixLoadXmlSecure -XmlText $reader.ReadToEnd() } finally { $reader.Dispose() }
+        return $manifest.DocumentElement.SelectSingleNode("*[local-name()='Identity']/@Publisher").Value
+    } catch {
+        Write-MsixLog -Level Debug -Message "No publisher read from $($file.Name): $($_.Exception.Message)"
+    } finally {
+        if ($zip) { $zip.Dispose() }
+    }
+}
+
+function _MsixGetStoreCertificate {
+    # The code signing certificates with a private key in one of the My stores.
+    param([Parameter(Mandatory)] [ValidateSet('CurrentUser', 'LocalMachine')] [string]$Location)
+    $codeSigning = '1.3.6.1.5.5.7.3.3'
+    Get-ChildItem -Path "Cert:\$Location\My" -ErrorAction SilentlyContinue |
+        Where-Object { $_.HasPrivateKey -and @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId }) -contains $codeSigning }
+}
+
+function _MsixGetStoreSigningArgument {
+    <#
+    The signtool arguments that say which certificate from the certificate store
+    signs a package.
+
+    Windows accepts one certificate only: the one with the package's Publisher
+    as its subject. 'signtool /a' does not look at that. It takes the one that
+    is valid longest, so with more than one certificate in the store it mostly
+    took the wrong one, and failed with 'An unexpected internal error has
+    occurred' (0x8007000B).
+    #>
+    [OutputType([string[]])]
+    param([Parameter(Mandatory)] [string]$PackagePath)
+
+    $publisher = _MsixGetPackagePublisher -PackagePath $PackagePath
+    if (-not $publisher) { return '/a' }
+    # Compared in the form that Windows writes: a manifest may have other quotes
+    # or spaces in the name than the certificate.
+    $subject = try { [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new($publisher).Decode('Reversed') } catch { $publisher }
+
+    $now = Get-Date
+    foreach ($location in 'CurrentUser', 'LocalMachine') {
+        $cert = _MsixGetStoreCertificate -Location $location |
+            Where-Object { $_.SubjectName.Decode('Reversed') -eq $subject -and $_.NotBefore -le $now -and $_.NotAfter -gt $now } |
+            Sort-Object -Property NotAfter -Descending | Select-Object -First 1
+        if (-not $cert) { continue }
+        Write-MsixLog -Level Info -Message "Using certificate $($cert.Thumbprint) from $location\My: $subject"
+        if ($location -eq 'LocalMachine') { return '/sm', '/sha1', $cert.Thumbprint }
+        return '/sha1', $cert.Thumbprint
+    }
+    Write-MsixLog -Level Warning -Message "The certificate store has no valid code signing certificate for this package's publisher ($publisher). signtool picks one itself now, and Windows refuses a signature with another subject. Import the certificate, or sign with -Pfx."
+    return '/a'
+}
+
+function _MsixSignPackage {
+    <#
+    Signs a package this module has just written: the one place that turns a
+    cmdlet's -Pfx / -PfxPassword into an Invoke-MsixSigning call.
+
+    -Pfx is passed on only when it is set. Without it the package is signed with
+    its publisher's certificate from the certificate store. Passing the empty
+    string on instead made every cmdlet that was called without -Pfx fail after
+    the unpack, the edit and the repack.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
+        Justification = 'ShouldProcess is called by Invoke-MsixSigning, which inherits -WhatIf / -Confirm.')]
+    param(
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [string]$Pfx,
+        [SecureString]$PfxPassword
+    )
+    $signArgs = @{ PackagePath = $PackagePath }
+    if ($Pfx) {
+        $signArgs['Pfx']         = $Pfx
+        $signArgs['PfxPassword'] = $PfxPassword
+    } elseif ($PfxPassword) {
+        # Most likely an unset variable passed to -Pfx: signing with whatever
+        # certificate the store offers would hide that.
+        throw '-PfxPassword was given without -Pfx. Pass the .pfx path too, or leave both out to sign with a certificate from the certificate store.'
+    }
+    Invoke-MsixSigning @signArgs
 }
 
 

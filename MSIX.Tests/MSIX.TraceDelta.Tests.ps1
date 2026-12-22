@@ -109,6 +109,17 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
         }
     }
 
+    Context '-ProcessName on a text trace' {
+        It 'keeps every failure and says that the log names no process' {
+            $base = NewLog @()
+            $cand = NewLog @((FsRow 'C:\Program Files\WindowsApps\app\one.log'), (FsRow 'C:\Program Files\WindowsApps\app\two.log'))
+            $out  = @(Compare-MsixTrace -Baseline $base -Candidate $cand -ProcessName 'app' 6>&1)
+            $diff = $out | Where-Object { $_.PSObject.Properties['Summary'] }
+            $diff.Summary.IntroducedRowCount | Should -Be 2
+            ($out | Out-String -Width 4096)  | Should -Match "holds no process names, so -ProcessName 'app' is not applied"
+        }
+    }
+
     Context 'Summary maths' {
         It 'ImprovementPct is 100 when everything was resolved' {
             $row  = FsRow 'C:\Program Files\WindowsApps\app\x.tmp'

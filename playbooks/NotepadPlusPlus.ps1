@@ -18,7 +18,7 @@
     Steps = @(
         @{ Cmdlet = 'Import-MsixSparseShellExtension'
            Args   = @{
-               SparsePackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix'
+               NestedPackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix'
            }
         }
 

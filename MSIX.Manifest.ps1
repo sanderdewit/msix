@@ -288,7 +288,7 @@ function Get-MsixManifest {
                 return (_MsixLoadXmlSecure -Path $out)
             } finally { $zip.Dispose() }
         } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            _MsixRemoveScratch -Path $tmp
         }
     }
 
@@ -371,12 +371,66 @@ function Add-MsixManifestNamespace {
     # correctly. The 3-arg overload with that URI is rejected by the DOM.
     $Manifest.Package.SetAttribute("xmlns:$Prefix", $uri)
 
-    $ignorable = $Manifest.Package.IgnorableNamespaces
+    # Get/SetAttribute, not the property: the attribute is optional, and
+    # PowerShell cannot create a missing one by assigning to it.
+    $ignorable = $Manifest.Package.GetAttribute('IgnorableNamespaces')
     if ($ignorable -notmatch "\b$([regex]::Escape($Prefix))\b") {
-        $Manifest.Package.IgnorableNamespaces = "$ignorable $Prefix".Trim()
+        $Manifest.Package.SetAttribute('IgnorableNamespaces', "$ignorable $Prefix".Trim())
     }
 
     Write-MsixLog -Level Debug -Message "Namespace added: xmlns:$Prefix"
+}
+
+function _MsixGetOrCreateCapabilities {
+    # The manifest's <Capabilities> element. By name and namespace:
+    # $Manifest.Package.Capabilities is '' for an empty element, and an array
+    # when there is a uap15:Capabilities next to it.
+    [OutputType([System.Xml.XmlElement])]
+    param([Parameter(Mandatory)] [xml]$Manifest)
+    $package = $Manifest.DocumentElement
+    $caps = $package.SelectSingleNode("*[local-name()='Capabilities' and namespace-uri()='$($package.NamespaceURI)']")
+    if (-not $caps) { $caps = $package.AppendChild($Manifest.CreateElement('Capabilities', $package.NamespaceURI)) }
+    return $caps
+}
+
+function _MsixAddManifestCapability {
+    <#
+    Declares one capability, unless it is there already, and returns whether it
+    was added. The one place that does this: the schema wants every Capability
+    first, then CustomCapability, then DeviceCapability, and MakeAppx rejects a
+    manifest with a Capability behind a microphone or webcam (0x80080204).
+    #>
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [xml]$Manifest,
+        [Parameter(Mandatory)] [string]$Name,
+        # A namespace prefix, 'standard' for a plain <Capability>, or 'device'
+        # for a <DeviceCapability>.
+        [string]$Namespace = 'rescap'
+    )
+    $caps = _MsixGetOrCreateCapabilities -Manifest $Manifest
+    $localName = if ($Namespace -eq 'device') { 'DeviceCapability' } else { 'Capability' }
+    foreach ($node in $caps.ChildNodes) {
+        if ($node.LocalName -eq $localName -and $node.GetAttribute('Name') -eq $Name) {
+            Write-MsixLog -Level Info -Message "Capability already present: $Name"
+            return $false
+        }
+    }
+
+    if ($Namespace -in 'standard', 'device') {
+        $new = $Manifest.CreateElement($localName, $caps.NamespaceURI)
+    } else {
+        Add-MsixManifestNamespace -Manifest $Manifest -Prefix $Namespace
+        $new = $Manifest.CreateElement("${Namespace}:$localName", (Get-MsixManifestNamespaceUri -Prefix $Namespace))
+    }
+    $new.SetAttribute('Name', $Name)
+    $next = $null     # nothing to go before: InsertBefore appends
+    if ($localName -eq 'Capability') {
+        $next = $caps.SelectSingleNode("*[local-name()='CustomCapability' or local-name()='DeviceCapability']")
+    }
+    $null = $caps.InsertBefore($new, $next)
+    Write-MsixLog -Level Info -Message "Capability added: $Name"
+    return $true
 }
 
 function Get-MsixManifestApplication {
@@ -632,6 +686,7 @@ function Set-MsixManifestMaxVersionTested {
         TargetDeviceFamily element is at or above a specific build:
           17134 — desktop4 modern context menus (1803)
           19041 — desktop6 file/registry virtualization (2004)
+          20348 — com4 in-process COM servers (Server 2022, Win11)
           22000 — desktop9 legacy IContextMenu handlers (Win11 21H2)
           26100 — Win32 App Isolation rescap capabilities
 

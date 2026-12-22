@@ -273,14 +273,23 @@ jobs:
           Write-Host 'Every command and parameter resolves on Windows PowerShell 5.1.'
 
   integration:
-    name: Integration Tests (real MSIX)
+    name: Integration Tests (real MSIX, ${{ matrix.shell }})
     runs-on: windows-latest
     needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        # 'powershell' is Windows PowerShell 5.1, the version the module is made
+        # for. These tests ran on 7 only, so nobody saw that Add-MsixCapability
+        # and Update-MsixPackageVersion failed on every package there.
+        shell: [pwsh, powershell]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v6
 
       - name: Install Pester
-        shell: pwsh
         run: Install-Module Pester -Force -SkipPublisherCheck -MinimumVersion 5.0
 
       # Build the toolchain the Integration-tagged tests need so they exercise
@@ -319,8 +328,11 @@ jobs:
           }
 
       - name: Run integration tests
-        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          # Windows PowerShell has Pester 3.4 of its own.
+          Import-Module Pester -MinimumVersion 5.0
           $cfg = New-PesterConfiguration
           $cfg.Run.Path          = './MSIX.Tests'
           $cfg.Run.PassThru      = $true

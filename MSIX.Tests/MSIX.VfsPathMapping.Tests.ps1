@@ -172,8 +172,11 @@ Describe 'Scanners report only files that are in the package' -Tag 'Heuristics' 
             'VFS\ProgramFilesX86\App\thumbs.dll'
             'VFS\ProgramFilesX86\App\shell.dll'
             'VFS\ProgramFilesX86\App\labsvc.exe'
+            'VFS\ProgramFilesX64\App\server.dll'
         )
         New-TestHive -Path (Join-Path $script:ScanWs 'Registry.dat') -Keys @{
+            "$script:Classes\CLSID\{33334444-5555-6666-7777-000000000001}\InProcServer32" = @{ '' = '[{ProgramFilesX64}]\App\server.dll'; 'ThreadingModel' = 'Both' }
+            "$script:Classes\CLSID\{33334444-5555-6666-7777-000000000002}\InProcServer32" = @{ '' = '[{System}]\mscoree.dll'; 'ThreadingModel' = 'Both' }
             "$script:Classes\.lab\$script:Thumb"  = @{ '' = '{c5aec3ec-e812-4677-a9a7-4fee1f9aa000}' }
             "$script:Classes\.miss\$script:Thumb" = @{ '' = '{11112222-3333-4444-5555-000000000009}' }
             "$script:Classes\CLSID\{c5aec3ec-e812-4677-a9a7-4fee1f9aa000}\InProcServer32" = @{ '' = '[{ProgramFilesX86}]\App\thumbs.dll' }
@@ -199,6 +202,13 @@ Describe 'Scanners report only files that are in the package' -Tag 'Heuristics' 
         $c = @(Get-MsixShellContextMenuEntry -PackagePath 'C:\nope.msix' -WorkspacePath $script:ScanWs)
         ($c | Where-Object HandlerName -eq 'LabMenu').VfsDllPath  | Should -BeExactly 'VFS\ProgramFilesX86\App\shell.dll'
         ($c | Where-Object HandlerName -eq 'GoneMenu').VfsDllPath | Should -BeNullOrEmpty
+    }
+
+    It 'COM servers: same rule' {
+        $c = @(Get-MsixComServerEntry -PackagePath 'C:\nope.msix' -WorkspacePath $script:ScanWs)
+        ($c | Where-Object Clsid -eq '{33334444-5555-6666-7777-000000000001}').VfsDllPath     | Should -BeExactly 'VFS\ProgramFilesX64\App\server.dll'
+        ($c | Where-Object Clsid -eq '{33334444-5555-6666-7777-000000000001}').ThreadingModel | Should -Be 'Both'
+        ($c | Where-Object Clsid -eq '{33334444-5555-6666-7777-000000000002}').VfsDllPath     | Should -BeNullOrEmpty
     }
 
     It 'services: same rule' {
@@ -300,6 +310,72 @@ Describe 'Add-MsixLegacyContextMenu maps a raw token DLL path with the canonical
             -Clsid '22223333-4444-5555-6666-000000000001' -DisplayName 'Lab' -SkipSigning 6>$null
         [xml]$m = Get-MsixManifest -Path $file
         $m.SelectSingleNode("//*[local-name()='Class']").GetAttribute('Path') | Should -BeExactly 'VFS\ProgramFilesX86\App\Shell.dll'
+    }
+}
+
+Describe 'COM servers of a captured package' -Tag 'Integration' {
+
+    BeforeAll {
+        $script:HaveMakeAppx = Test-MsixFixtureToolingAvailable
+        if ($script:HaveMakeAppx) {
+            # MaxVersionTested 22621: from about there on MakeAppx checks com4 elements against the schema.
+            $script:NewTarget = @(@{ Name = 'Windows.Desktop'; MinVersion = '10.0.17763.0'; MaxVersionTested = '10.0.22621.0' })
+            $script:ComDir = Join-Path -Path $TestDrive -ChildPath 'com'
+            $null = New-Item -ItemType Directory -Path $script:ComDir -Force
+            $dat = Join-Path $script:ComDir 'Registry.dat'
+            New-TestHive -Path $dat -Keys @{
+                "$script:Classes\CLSID\{44445555-6666-7777-8888-000000000001}\InProcServer32" = @{ '' = '[{ProgramFilesX64}]\App\one.dll'; 'ThreadingModel' = 'Apartment' }
+                "$script:Classes\CLSID\{44445555-6666-7777-8888-000000000002}\InProcServer32" = @{ '' = '[{ProgramFilesX64}]\App\one.dll'; 'ThreadingModel' = 'free' }
+                "$script:Classes\CLSID\{44445555-6666-7777-8888-000000000003}\InProcServer32" = @{ '' = '[{ProgramFilesX64}]\App\two.ocx'; 'ThreadingModel' = 'Apartment' }
+                'REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Classes\CLSID\{44445555-6666-7777-8888-000000000001}\InProcServer32' = @{ '' = '[{ProgramFilesX86}]\App\one.dll'; 'ThreadingModel' = 'Apartment' }
+            }
+            $script:ComPkg = (New-MsixTestFixture -OutputPath (Join-Path $script:ComDir 'com.msix') -TargetDeviceFamilies $script:NewTarget -Files @(
+                @{ Path = 'Registry.dat'; Bytes = [IO.File]::ReadAllBytes($dat) }
+                @{ Path = 'VFS\ProgramFilesX64\App\one.dll'; Bytes = [byte[]](0x4D, 0x5A) }
+                @{ Path = 'VFS\ProgramFilesX64\App\two.ocx'; Bytes = [byte[]](0x4D, 0x5A) }
+                @{ Path = 'VFS\ProgramFilesX86\App\one.dll'; Bytes = [byte[]](0x4D, 0x5A) }
+            )).PackagePath
+        }
+    }
+    BeforeEach { if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx not available.' } }
+
+    It 'AutoFix declares them the way the manifest schema wants, and the finding is gone' {
+        $out = Join-Path $script:ComDir 'com-fixed.msix'
+        $report = Get-MsixCompatibilityReport -PackagePath $script:ComPkg 6>$null
+        $report.Findings.Category | Should -Contain 'ComServer'
+        $log = Invoke-MsixAutoFixFromAnalysis -Report $report -PackagePath $script:ComPkg -OutputPath $out -SkipSigning -Confirm:$false 6>&1 | Out-String -Width 4096
+        $log | Should -Match "skipping COM class \{44445555-6666-7777-8888-000000000003\}: the manifest accepts only a \.dll"
+
+        [xml]$m = Get-MsixManifest -Path $out
+        $classes = @($m.SelectNodes("//*[local-name()='InProcessServer']/*[local-name()='Class']"))
+        @($classes | ForEach-Object { "$($_.GetAttribute('Id')) $($_.GetAttribute('ThreadingModel')) $($_.ParentNode.GetAttribute('Path'))" } | Sort-Object) | Should -Be @(
+            '44445555-6666-7777-8888-000000000001 STA VFS\ProgramFilesX64\App\one.dll'
+            '44445555-6666-7777-8888-000000000002 MTA VFS\ProgramFilesX64\App\one.dll'
+        )
+
+        $left = @(Get-MsixHeuristicFinding -PackagePath $out 6>$null | Where-Object Category -eq 'ComServer')
+        @($left.ComEntries).Clsid | Should -Be @('{44445555-6666-7777-8888-000000000003}')
+    }
+
+    It 'Add-MsixComServerExtension writes one entry for a class given twice' {
+        $out = Join-Path $script:ComDir 'twice.msix'
+        $server = @{ Clsid = '{44445555-6666-7777-8888-000000000001}'; VfsDllPath = 'VFS/ProgramFilesX64/App/one.dll'; ThreadingModel = 'MainSTA' }
+        Add-MsixComServerExtension -PackagePath $script:ComPkg -OutputPath $out -Servers $server, $server -SkipSigning 6>$null
+        [xml]$m = Get-MsixManifest -Path $out
+        $class = @($m.SelectNodes("//*[local-name()='InProcessServer']/*[local-name()='Class']"))
+        $class.Count | Should -Be 1
+        $class[0].GetAttribute('ThreadingModel')   | Should -BeExactly 'MainSTA'
+        $class[0].ParentNode.GetAttribute('Path')  | Should -BeExactly 'VFS\ProgramFilesX64\App\one.dll'
+        # Below this build Windows ignores the entry (seen in Windows Sandbox).
+        ([version]$m.Package.Dependencies.TargetDeviceFamily.MaxVersionTested).Build | Should -BeGreaterOrEqual 20348
+    }
+
+    It 'Add-MsixComServerExtension refuses <Because>' -ForEach @(
+        @{ Because = 'a server that is not a .dll'; Dll = 'VFS\ProgramFilesX64\App\two.ocx'; Model = 'Both'; Message = '*accepts only a .dll*' }
+        @{ Because = 'an unknown threading model';  Dll = 'VFS\ProgramFilesX64\App\one.dll'; Model = 'Some'; Message = "*Unknown ThreadingModel 'Some'*" }
+    ) {
+        { Add-MsixComServerExtension -PackagePath $script:ComPkg -SkipSigning -Servers @{ Clsid = '{44445555-6666-7777-8888-000000000009}'; VfsDllPath = $Dll; ThreadingModel = $Model } } |
+            Should -Throw $Message
     }
 }
 

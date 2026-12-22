@@ -14,7 +14,14 @@ access masks on keys the OS would otherwise mark write-only-via-redirect.
 
 ## Supported types
 
-`type: ModifyKeyAccess` (currently the only type wrapped by this module)
+| `-Type`             | Effect                                                   |
+|---------------------|----------------------------------------------------------|
+| `ModifyKeyAccess`   | Asks Windows for less access than the app does (default) |
+| `FakeDelete`        | Reports success when the app may not delete a key        |
+| `DeletionMarker`    | Lets the app see a key as deleted                        |
+| `Hklm2Hkcu`         | Redirects every write to HKLM to HKCU; PSF has no patterns for this one |
+
+`-Access` goes with `ModifyKeyAccess`:
 
 | Access option       | Effect                                                  |
 |---------------------|----------------------------------------------------------|
@@ -41,22 +48,29 @@ Generated:
 ```json
 {
   "dll": "RegLegacyFixups.dll",
-  "config": {
-    "type": "ModifyKeyAccess",
-    "remediation": [
-      {
-        "hive": "HKLM",
-        "access": "Full2MaxAllowed",
-        "patterns": ["SOFTWARE\\Contoso\\*", "SOFTWARE\\WOW6432Node\\Contoso\\*"]
-      }
-    ]
-  }
+  "config": [
+    {
+      "remediation": [
+        {
+          "type": "ModifyKeyAccess",
+          "hive": "HKLM",
+          "patterns": ["SOFTWARE\\\\Contoso(\\\\.*)?", "SOFTWARE\\\\WOW6432Node\\\\Contoso(\\\\.*)?"],
+          "access": "Full2MaxAllowed"
+        }
+      ]
+    }
+  ]
 }
 ```
 
-## Notes / TODO
+## Notes
 
-- TMurgent's fork supports additional types (`FakeDelete`, `DeletionMarker`,
-  `Redirect`) — not yet wrapped; you can hand-construct the hashtable if needed.
+- PSF wants a regular expression for the whole key path. `Add-MsixPsfV2` and
+  `New-MsixPsfConfig` make one from a path with `*`; `\*` at the end stands for the
+  key itself and everything under it. An expression of your own needs double
+  backslashes: `'SOFTWARE\\(Contoso|Fabrikam).*'`.
+- Module versions before 0.75.7 wrote these settings in another form, and PSF
+  then did not load the fixup. Run `Add-MsixPsfV2 -Fixups @()` once on such a
+  package to correct it.
 - HKLM writes are still redirected to the per-package private hive even with
   this fixup. For genuine per-machine state, ship a separate config script.

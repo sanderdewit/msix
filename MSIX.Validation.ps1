@@ -60,8 +60,8 @@ function Test-MsixPsfConfig {
         top-level applications and processes arrays PSFLauncher requires.
 
     .DESCRIPTION
-        Add-MsixPsfV2 calls this after generating or merging config.json so
-        a malformed config fails the pipeline before repack. Throws on the
+        Add-MsixPsfV2 runs the same check on the config it generates or merges,
+        so a malformed config fails the pipeline before repack. Throws on the
         first missing structural element; returns $true on success.
 
     .PARAMETER Path
@@ -84,20 +84,29 @@ function Test-MsixPsfConfig {
     }
 
     try {
-        $json = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        # PSF reads this file as UTF-8. Get-Content on Windows PowerShell 5.1
+        # reads a file without a byte-order mark as ANSI.
+        $text = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).ProviderPath)
     } catch {
-        throw "PSF config is not valid JSON: $_"
+        throw "PSF config cannot be read: $_"
     }
-
-    if (-not $json.applications) {
-        throw "PSF config missing 'applications' array"
-    }
-    if (-not $json.processes) {
-        throw "PSF config missing 'processes' array"
-    }
+    _MsixAssertPsfConfig -Json $text
 
     Write-MsixLog -Level Debug -Message "PSF config OK: $Path"
     return $true
+}
+
+function _MsixAssertPsfConfig {
+    # Throws when the text is not a PSF config.json. Add-MsixPsfV2 checks the
+    # text before it writes the file, so a -WhatIf run is checked as well.
+    param([string]$Json)
+    try {
+        $config = $Json | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "PSF config is not valid JSON: $_"
+    }
+    if (-not $config.applications) { throw "PSF config missing 'applications' array" }
+    if (-not $config.processes)    { throw "PSF config missing 'processes' array" }
 }
 
 function Assert-MsixProcessSuccess {

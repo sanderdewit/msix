@@ -140,12 +140,15 @@ Describe '_MsixGetChromiumPsfTarget' -Tag 'AutoFix' {
         $t.Marker | Should -Match 'chrome_elf\.dll$'
     }
 
-    It 'checks the first Application, the one PSF wraps' {
-        $manifest = New-TestManifest -Applications @(
-            @{ Id = 'Tool';   Exe = 'VFS\ProgramFilesX64\Vendor\Tool\tool.exe' }
-            @{ Id = 'Chrome'; Exe = "$script:ChromeApp\chrome.exe" }
-        )
-        $zip = New-TestZipPackage -Path (Join-Path $TestDrive 'tool-first.msix') -ManifestXml $manifest -Files (@($script:ChromeFiles) + 'VFS\ProgramFilesX64\Vendor\Tool\tool.exe')
+    It 'returns nothing when another Application can have PSF (<Case>)' -TestCases @(
+        @{ Case = 'tool first';   Order = 'Tool', 'Chrome' }
+        @{ Case = 'chrome first'; Order = 'Chrome', 'Tool' }
+    ) {
+        param($Case, $Order)
+        # Add-MsixPsfV2 leaves only Chrome out of such a package.
+        $exe = @{ Tool = 'VFS\ProgramFilesX64\Vendor\Tool\tool.exe'; Chrome = "$script:ChromeApp\chrome.exe" }
+        $manifest = New-TestManifest -Applications @(foreach ($id in $Order) { @{ Id = $id; Exe = $exe[$id] } })
+        $zip = New-TestZipPackage -Path (Join-Path $TestDrive "$Case.msix") -ManifestXml $manifest -Files (@($script:ChromeFiles) + $exe['Tool'])
         InModuleScope MSIX -Parameters @{ P = $zip } { param($P) _MsixGetChromiumPsfTarget -PackagePath $P } | Should -BeNullOrEmpty
     }
 

@@ -89,7 +89,7 @@ Describe 'Atomic pack-sign-move enforced in heuristic mutators (issues #34 + #37
         # Pack to scratch
         $window | Should -Match '\$scratch\s*=\s*Join-Path'
         # Sign at scratch (when SkipSigning is false)
-        $window | Should -Match 'Invoke-MsixSigning\s+-PackagePath\s+\$scratch'
+        $window | Should -Match '(?:Invoke-MsixSigning|_MsixSignPackage)\s+-PackagePath\s+\$scratch'
         # Move to $target on success
         $window | Should -Match 'Move-Item\s+-LiteralPath\s+\$scratch\s+-Destination\s+\$target\s+-Force'
         # UnsignedOutputPath recovery path on signing failure
@@ -120,7 +120,7 @@ Describe 'Atomic pack-sign-move enforced in heuristic mutators (issues #34 + #37
         $window | Should -Match 'UnsignedOutputPath'
         # And it must NOT redefine its own scratch-pack sequence (that would
         # bypass the helper's atomic semantics).
-        $window | Should -Not -Match 'Invoke-MsixSigning\s+-PackagePath\s+\$scratch'
+        $window | Should -Not -Match '(?:Invoke-MsixSigning|_MsixSignPackage)\s+-PackagePath\s+\$scratch'
     }
 }
 
@@ -155,7 +155,7 @@ Describe 'Inline atomic pack-sign-move in large bespoke mutators (issue #40)' -T
         } else {
             # Inline form: scratch + signed at scratch + Move-Item to target.
             $window | Should -Match '\$scratch\s*=\s*Join-Path'
-            $window | Should -Match 'Invoke-MsixSigning\s+-PackagePath\s+\$scratch'
+            $window | Should -Match '(?:Invoke-MsixSigning|_MsixSignPackage)\s+-PackagePath\s+\$scratch'
             $window | Should -Match 'Move-Item\s+-LiteralPath\s+\$scratch'
             $window | Should -Match 'UnsignedOutputPath'
         }

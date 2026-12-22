@@ -816,7 +816,7 @@ function _MsixInstallArchiveTool {
         }
         throw
     } finally {
-        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $tmpRoot
     }
 
     return [pscustomobject]@{
@@ -940,7 +940,9 @@ function Install-MsixPsfBinary {
         Reinstall even if the latest version is already present.
 
     .PARAMETER AssetPattern
-        Regex matched against asset names. Defaults to '\.zip$' so any zip works.
+        Regex matched against asset names. Defaults to '\.zip$' so any zip
+        works, except one with a debug build: that needs Visual Studio's debug
+        runtime, which only a developer's PC has.
 
     .PARAMETER Version
         Release tag to install instead of the latest, e.g. 'v2026.07.01'. The
@@ -971,7 +973,7 @@ function Install-MsixPsfBinary {
     param(
         [string]$Destination,
         [switch]$Force,
-        [string]$AssetPattern = '\.zip$',
+        [string]$AssetPattern = '^(?!.*debug).*\.zip$',
         [string]$Version
     )
 
@@ -1093,7 +1095,7 @@ function Install-MsixPsfBinary {
             }
             throw
         } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            _MsixRemoveScratch -Path $tmp
         }
     }
 
@@ -1659,7 +1661,7 @@ function Install-MsixSdkTool {
             $script:MsixLastSdkInstallError = "Install-MsixSdkTool $Version ($Architecture) failed: $($failure.Exception.Message)"
             throw
         } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            _MsixRemoveScratch -Path $tmp
         }
     }
 

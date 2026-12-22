@@ -68,7 +68,7 @@ Describe 'Manifest helpers' -Tag 'Manifest' {
             [xml]$x = $script:SampleManifest
             Add-MsixManifestNamespace -Manifest $x -Prefix 'desktop'
             Add-MsixManifestNamespace -Manifest $x -Prefix 'desktop'
-            ($x.Package.Attributes | Where-Object { $_.Value -eq 'http://schemas.microsoft.com/appx/manifest/desktop/windows10' }).Count |
+            @($x.Package.Attributes | Where-Object { $_.Value -eq 'http://schemas.microsoft.com/appx/manifest/desktop/windows10' }).Count |
                 Should -Be 1
         }
         It 'Throws on unknown prefix' {
@@ -126,7 +126,7 @@ Describe 'Manifest helpers' -Tag 'Manifest' {
 
             $m.PSTypeNames | Should -Contain 'MSIX.ManifestDocument'
             $m.Package.LocalName | Should -Be 'Package'
-            (Select-MsixManifestNodes -Manifest $m -XPath '//f:Application').Count |
+            @(Select-MsixManifestNodes -Manifest $m -XPath '//f:Application').Count |
                 Should -Be 1
         }
 

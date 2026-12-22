@@ -15,6 +15,38 @@
 # the now-unused inner .msix, then repacks/signs atomically.
 # =============================================================================
 
+function _MsixExpandPackageZip {
+    <#
+    Extracts a package as a plain zip, without the manifest validation that
+    MakeAppx unpack does. A package stores its file names percent-encoded
+    ('My%20File.dll'), which ZipFile.ExtractToDirectory leaves as they are, so
+    each name is decoded here. SECURITY: decoding can produce '..\', so every
+    path is checked to stay below -Destination.
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [string]$Destination
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $name = [Uri]::UnescapeDataString($entry.FullName).Replace('/', '\')
+            if ($name.EndsWith('\')) { continue }      # a folder entry
+            $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $name))
+            if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "the file name '$($entry.FullName)' points outside the package."
+            }
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 function Import-MsixSparseShellExtension {
     <#
     .SYNOPSIS
@@ -39,7 +71,11 @@ function Import-MsixSparseShellExtension {
           1. Copy the inner payload (DLLs, resources, …) into the outer VFS
              at the same path the inner package sat at.
           2. Lift every <*:Extension> element from the inner manifest's
-             <Package><Extensions> into the outer manifest's <Package><Extensions>.
+             <Package><Extensions> into the outer manifest's <Package><Extensions>,
+             and the COM server and Explorer context menus of an inner
+             Application into the outer Application that starts the same program
+             (else the first one). A COM class or menu that the outer package
+             already declares is skipped.
           3. Rewrite com:Class/@Path to be package-relative — prepending the
              outer-VFS directory the inner sat in.
           4. Delete the now-unused inner .msix (unless -KeepInnerPackage).
@@ -158,11 +194,10 @@ function Import-MsixSparseShellExtension {
         # exist in the package". We only READ the inner package (manifest +
         # payload copy), so plain zip extraction is exactly equivalent and
         # cannot trip over validation.
-        New-Item -ItemType Directory -Path $inner -Force | Out-Null
+        New-Item -ItemType Directory -Path $inner -Force -WhatIf:$false -Confirm:$false | Out-Null
         $inner = (Get-Item -LiteralPath $inner).FullName   # long-form (see note above)
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
         try {
-            [IO.Compression.ZipFile]::ExtractToDirectory($innerPkg, $inner)
+            _MsixExpandPackageZip -Path $innerPkg -Destination $inner
         } catch {
             throw "Extracting the nested package '$NestedPackagePath' failed: $($_.Exception.Message)"
         }
@@ -203,75 +238,6 @@ function Import-MsixSparseShellExtension {
             $null = $outerExistingUris.Add($a.Value)
         }
 
-        # ── Locate (or create) outer <Package><Extensions> ───────────────
-        $outerExtensions = $null
-        foreach ($child in $outerPkgEl.ChildNodes) {
-            if ($child.LocalName -eq 'Extensions' -and $child.ParentNode -eq $outerPkgEl) {
-                $outerExtensions = $child
-                break
-            }
-        }
-        if (-not $outerExtensions) {
-            $outerExtensions = $outerXml.CreateElement('Extensions', $outerPkgEl.NamespaceURI)
-            $null = $outerPkgEl.AppendChild($outerExtensions)
-        }
-
-        # ── Locate inner <Package><Extensions> ───────────────────────────
-        $innerExtensions = $null
-        foreach ($child in $innerPkgEl.ChildNodes) {
-            if ($child.LocalName -eq 'Extensions' -and $child.ParentNode -eq $innerPkgEl) {
-                $innerExtensions = $child
-                break
-            }
-        }
-
-        $extensionsMerged = 0
-        $pathsFixed       = 0
-
-        if ($innerExtensions) {
-            foreach ($extNode in @($innerExtensions.ChildNodes)) {
-                if ($extNode.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
-                if ($extNode.LocalName -ne 'Extension') { continue }
-
-                # ImportNode (deep) so foreign-namespace nodes keep their URIs.
-                $cloned = $outerXml.ImportNode($extNode, $true)
-                $null = $outerExtensions.AppendChild($cloned)
-                $extensionsMerged++
-
-                # Rewrite every com:Class/@Path inside this just-imported subtree.
-                # com:Class can live at varying depths under com:Extension —
-                # walk the subtree.
-                $stack = [System.Collections.Generic.Stack[System.Xml.XmlNode]]::new()
-                $stack.Push($cloned)
-                while ($stack.Count -gt 0) {
-                    $n = $stack.Pop()
-                    if ($n.NodeType -eq [System.Xml.XmlNodeType]::Element -and $n.LocalName -eq 'Class') {
-                        $pathAttr = $n.Attributes['Path']
-                        if ($pathAttr) {
-                            $old = $pathAttr.Value
-                            if ($old) {
-                                $alreadyRelative = (
-                                    $old -match '^[A-Za-z]:[\\/]' -or
-                                    $old.StartsWith('VFS\') -or
-                                    $old.StartsWith('VFS/') -or
-                                    $old.StartsWith('\\')
-                                )
-                                if (-not $alreadyRelative) {
-                                    $new = if ($basePath) { (Join-Path -Path $basePath -ChildPath $old) } else { $old }
-                                    $pathAttr.Value = $new
-                                    $pathsFixed++
-                                    Write-MsixLog -Level Info -Message "Sparse merge: Path '$old' -> '$new'"
-                                } else {
-                                    Write-MsixLog -Level Debug -Message "Sparse merge: leaving already-rooted Path '$old' alone"
-                                }
-                            }
-                        }
-                    }
-                    foreach ($c in $n.ChildNodes) { $stack.Push($c) }
-                }
-            }
-        }
-
         # ── Copy inner payload into outer VFS ─────────────────────────────
         $skipNames = @(
             'AppxManifest.xml',
@@ -308,6 +274,104 @@ function Import-MsixSparseShellExtension {
         }
         Write-MsixLog -Level Info -Message "Sparse merge: copied $filesCopied file(s) into '$basePath'"
 
+        # ── Lift the declarations into the outer manifest ─────────────────
+        # Package-level extensions go to the package level. A sparse package
+        # declares its shell extension inside its Application (Notepad++'s
+        # NppShell.msix, VS Code's code_x64.appx), so the COM server and the
+        # Explorer menus of an inner Application go to the Application that
+        # starts the same program, else to the first one. Its other extensions
+        # (aliases, protocols) belong to the inner package and stay behind.
+        $shellCategories = 'windows.comServer', 'windows.fileExplorerContextMenus',
+                           'windows.fileExplorerClassicContextMenuHandler', 'windows.fileExplorerClassicDragDropContextMenuHandler'
+        $lifts = @(
+            foreach ($extNode in @($innerPkgEl.SelectNodes("*[local-name()='Extensions']/*[local-name()='Extension']"))) {
+                [pscustomobject]@{ Node = $extNode; Program = $null }
+            }
+            foreach ($innerApp in @($innerPkgEl.SelectNodes("*[local-name()='Applications']/*[local-name()='Application']"))) {
+                foreach ($extNode in @($innerApp.SelectNodes("*[local-name()='Extensions']/*[local-name()='Extension']"))) {
+                    if ($extNode.GetAttribute('Category') -notin $shellCategories) { continue }
+                    [pscustomobject]@{ Node = $extNode; Program = [string](Split-Path -Path ("0\" + $innerApp.GetAttribute('Executable')) -Leaf) }
+                }
+            }
+        )
+
+        $extensionsMerged = 0
+        $pathsFixed       = 0
+        foreach ($lift in $lifts) {
+            # ImportNode (deep) so foreign-namespace nodes keep their URIs.
+            $cloned = $outerXml.ImportNode($lift.Node, $true)
+            $category = $cloned.GetAttribute('Category')
+
+            # What the outer package already declares stays as it is: MakeAppx
+            # rejects a COM class that is declared twice.
+            $declared = @($outerXml.SelectNodes("//*[local-name()='Class']/@Id") | ForEach-Object { $_.Value.Trim('{', '}') })
+            if ($category -ne 'windows.comServer') {
+                $declared = @($outerXml.SelectNodes("//*[local-name()='Extension' and @Category='$category']//@Clsid") | ForEach-Object { $_.Value.Trim('{', '}') })
+            }
+            $known = @($cloned.SelectNodes("descendant::*[local-name()='Class']/@Id | descendant::*/@Clsid") |
+                Where-Object { $_.Value.Trim('{', '}') -in $declared })
+            foreach ($attribute in $known) {
+                $element = $attribute.OwnerElement
+                Write-MsixLog -Level Info -Message "Sparse merge: $category for $($attribute.Value) is already declared; skipping."
+                # The element and the containers that it leaves empty.
+                while ($element -and -not [object]::ReferenceEquals($element, $cloned)) {
+                    $parent = $element.ParentNode
+                    $null = $parent.RemoveChild($element)
+                    $element = if ($parent.SelectSingleNode('*')) { $null } else { $parent }
+                }
+            }
+            if ($known -and -not $cloned.SelectSingleNode('*')) { continue }
+
+            # Rewrite every com:Class/@Path inside this subtree: it is relative
+            # to the folder the inner package sat in.
+            $stack = [System.Collections.Generic.Stack[System.Xml.XmlNode]]::new()
+            $stack.Push($cloned)
+            while ($stack.Count -gt 0) {
+                $n = $stack.Pop()
+                if ($n.NodeType -eq [System.Xml.XmlNodeType]::Element -and $n.LocalName -eq 'Class') {
+                    $pathAttr = $n.Attributes['Path']
+                    if ($pathAttr -and $pathAttr.Value) {
+                        $old = $pathAttr.Value
+                        $alreadyRelative = (
+                            $old -match '^[A-Za-z]:[\\/]' -or
+                            $old.StartsWith('VFS\') -or
+                            $old.StartsWith('VFS/') -or
+                            $old.StartsWith('\\')
+                        )
+                        if (-not $alreadyRelative) {
+                            $new = if ($basePath) { (Join-Path -Path $basePath -ChildPath $old) } else { $old }
+                            $pathAttr.Value = $new
+                            $pathsFixed++
+                            Write-MsixLog -Level Info -Message "Sparse merge: Path '$old' -> '$new'"
+                        } else {
+                            Write-MsixLog -Level Debug -Message "Sparse merge: leaving already-rooted Path '$old' alone"
+                        }
+                        if (-not (Test-Path -LiteralPath (Join-Path -Path $workspace -ChildPath $pathAttr.Value) -PathType Leaf)) {
+                            Write-MsixLog -Level Warning -Message "Sparse merge: '$($pathAttr.Value)', the server of COM class $($n.GetAttribute('Id')), is not in the package."
+                        }
+                    }
+                }
+                foreach ($c in $n.ChildNodes) { $stack.Push($c) }
+            }
+
+            if ($null -eq $lift.Program) {
+                $null = (_MsixGetOrCreatePackageExtensions -Manifest $outerXml).AppendChild($cloned)
+            } else {
+                $outerApps = @($outerXml.SelectNodes("/*/*[local-name()='Applications']/*[local-name()='Application']"))
+                $outerApp = @($outerApps | Where-Object {
+                    $program = _MsixGetApplicationProgram -Workspace $workspace -Application $_
+                    $program -and (Split-Path -Path "0\$program" -Leaf) -eq $lift.Program
+                }) + $outerApps | Select-Object -First 1
+                if (-not $outerApp) { throw "The outer package has no Application to take the shell extension of '$NestedPackagePath'." }
+                $target = _MsixGetOrCreateApplicationExtensions -Manifest $outerXml -AppId $outerApp.GetAttribute('Id')
+                $null = $target.SelectSingleNode("*[local-name()='Extensions']").AppendChild($cloned)
+            }
+            $extensionsMerged++
+        }
+        if (-not $extensionsMerged) {
+            Write-MsixLog -Level Warning -Message "Sparse merge: '$NestedPackagePath' has no declaration that the outer package needs; only its files are merged."
+        }
+
         # ── Delete the inner .msix unless asked to keep ──────────────────
         if (-not $KeepInnerPackage) {
             if ($PSCmdlet.ShouldProcess($innerPkg, 'Remove nested .msix')) {
@@ -331,7 +395,7 @@ function Import-MsixSparseShellExtension {
             Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx pack'
             $packOk = $true
             if (-not $SkipSigning) {
-                Invoke-MsixSigning -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
+                _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword
             }
             Move-Item -LiteralPath $scratch -Destination $target -Force
             return [pscustomobject]@{
@@ -348,10 +412,10 @@ function Import-MsixSparseShellExtension {
             }
             throw
         } finally {
-            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue }
+            _MsixRemoveScratch -Path $scratch
         }
     } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $inner) { Remove-Item -LiteralPath $inner -Recurse -Force -ErrorAction SilentlyContinue }
+        _MsixRemoveScratch -Path $workspace
+        _MsixRemoveScratch -Path $inner
     }
 }

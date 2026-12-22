@@ -165,7 +165,7 @@ function Get-MsixDebugRecommendation {
             'RegLegacyFixups' {
                 $lines.Add("# Manifest alternative (Win11+, no PSF overhead): Set-MsixRegistryWriteVirtualization -PackagePath '$PackagePath' -Pfx '$Pfx' $passArg")
                 $lines.Add("Add-MsixPsfV2 -PackagePath '$PackagePath' ``")
-                $lines.Add("    -Fixups @( New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\\<Vendor>\\*' ) ``")
+                $lines.Add("    -Fixups @( New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\<Vendor>\*' ) ``")
                 $lines.Add("    -Pfx '$Pfx' $passArg")
             }
             'MultiApp' {

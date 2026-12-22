@@ -312,6 +312,9 @@ function Add-MsixStandardScript {
         -AdditionalFiles. The signing certificate is shared between the script
         and the package so they form a coherent signed artefact.
 
+        The script runs under the execution policy of the PC, and Windows
+        clients allow no scripts by default. See New-MsixPsfStartScriptConfig.
+
     .PARAMETER PackagePath
         The .msix file to modify.
 
@@ -449,7 +452,7 @@ function Add-MsixStandardScript {
         Add-MsixPsfV2 @psfArgs
 
     } finally {
-        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $stage
     }
 }
 

@@ -570,6 +570,74 @@ function _MsixWriteUtf8 {
     [IO.File]::WriteAllText($Path, $body, [Text.UTF8Encoding]::new([bool]$WithBom))
 }
 
+function _MsixConvertToNode {
+    # Hashtables and ConvertFrom-Json objects as ordered dictionaries, lists as
+    # arrays: one shape to compare, merge and write out. A copy, so the caller's
+    # hashtables and the parsed file stay as they are.
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $node = [ordered]@{}
+        foreach ($key in @($Value.PSBase.Keys)) { $node[[string]$key] = _MsixConvertToNode -Value $Value[$key] }
+        return $node
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $node = [ordered]@{}
+        foreach ($property in @($Value.PSObject.Properties)) { $node[$property.Name] = _MsixConvertToNode -Value $property.Value }
+        return $node
+    }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
+        $list = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $Value) { $list.Add((_MsixConvertToNode -Value $item)) }
+        return , $list.ToArray()
+    }
+    return $Value
+}
+
+function _MsixGetNodeText {
+    # Text that is the same for two equal nodes, whatever the order of their keys.
+    [OutputType([string])]
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $pairs = foreach ($key in @($Value.PSBase.Keys | Sort-Object)) { "${key}=$(_MsixGetNodeText -Value $Value[$key])" }
+        return "{$($pairs -join ';')}"
+    }
+    if ($Value -is [array]) {
+        $items = foreach ($item in $Value) { _MsixGetNodeText -Value $item }
+        return "[$($items -join ';')]"
+    }
+    # Not the type itself: a number is an Int32 in a hashtable, an Int64 in parsed JSON.
+    if ($Value -is [string]) { return "s:$Value" }
+    if ($Value -is [bool])   { return "b:$Value" }
+    return "n:$Value"
+}
+
+function _MsixRemoveScratch {
+    <#
+    .SYNOPSIS
+        Deletes the module's own temporary files and folders, also under -WhatIf.
+
+    .DESCRIPTION
+        Every cmdlet that unpacks a package cleans up its workspace and scratch
+        package in a finally block. A plain Remove-Item there inherits -WhatIf
+        from the calling cmdlet and does nothing, while New-MsixWorkspace creates
+        the folder regardless: each preview left the unpacked package and the
+        repacked copy behind in %TEMP%.
+
+        Use this ONLY for files the module created itself. Deleting anything the
+        caller owns must go through Remove-Item, so -WhatIf and -Confirm apply.
+        A path that does not exist, or that is still in use, is skipped.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Private scratch cleanup; it must run under -WhatIf too.')]
+    param([string[]]$Path)
+    foreach ($item in $Path) {
+        if (-not $item -or -not (Test-Path -LiteralPath $item)) { continue }
+        Remove-Item -LiteralPath $item -Recurse -Force -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
 function _MsixPreserveUnsigned {
     <#
     .SYNOPSIS

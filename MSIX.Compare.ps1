@@ -25,7 +25,7 @@ function _MsixUnpackForCompare {
         $r = Invoke-MsixProcess -FilePath (_MsixToolPath -Name 'MakeAppx.exe' -Root $toolsRoot) -ArgumentList @('unpack', '/p', $fileinfo.FullName, '/d', $workspace, '/o')
         Assert-MsixProcessSuccess -Result $r -Operation 'MakeAppx unpack'
     } catch {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $workspace
         throw
     }
     return $workspace
@@ -261,7 +261,7 @@ function Compare-MsixPackage {
             SigningChanges  = $signingChanges
         }
     } finally {
-        Remove-Item -LiteralPath $leftWs  -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $rightWs -Recurse -Force -ErrorAction SilentlyContinue
+        _MsixRemoveScratch -Path $leftWs
+        _MsixRemoveScratch -Path $rightWs
     }
 }

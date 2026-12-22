@@ -98,7 +98,7 @@ Describe 'Trace Fixup parser' -Tag 'Trace' {
         It 'Deduplicates by category + leaf' {
             $f1 = [pscustomobject]@{ Function='CreateFileW'; Path='C:\Program Files\WindowsApps\a.log'; Result='ACCESS_DENIED'; ProcessId=1; ThreadId='A' }
             $f2 = [pscustomobject]@{ Function='CreateFileW'; Path='C:\Program Files\WindowsApps\a.log'; Result='ACCESS_DENIED'; ProcessId=2; ThreadId='B' }
-            (ConvertFrom-MsixTraceToFinding -Failures @($f1, $f2)).Count | Should -Be 1
+            @(ConvertFrom-MsixTraceToFinding -Failures @($f1, $f2)).Count | Should -Be 1
         }
     }
 }

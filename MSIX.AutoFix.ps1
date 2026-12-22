@@ -218,7 +218,7 @@ function Invoke-MsixAutoFix {
         _Stage 'Recommended:InjectPsf' {
             $psfArgs = @{
                 PackagePath = $current
-                Fixups      = $PsfFixups
+                Fixups      = @($PsfFixups | Where-Object { $_ })     # none is an empty list, not $null
                 SkipSigning = $true
             }
             if ($PsfAppOptions)         { $psfArgs['AppOptions']        = $PsfAppOptions }
@@ -265,7 +265,7 @@ function Invoke-MsixAutoFix {
         return
     }
     Write-MsixLog -Level Info -Message '==> Sign'
-    Invoke-MsixSigning -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
+    _MsixSignPackage -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
 
     return [pscustomobject]@{
         PackagePath = $current
@@ -671,10 +671,14 @@ function Invoke-MsixAutoFixFromAnalysis {
     # Requires the opt-in switch AND the explicit framework identity.
     if ($byCat.ContainsKey('BundledRuntime')) {
         if ($DeduplicateBundledRuntime -and $RuntimeFrameworkName -and $RuntimeFrameworkMinVersion -and $RuntimeFrameworkPublisher) {
-            $runtimeEntries = @($Report.Findings |
+            $bundledRuntimes = @($Report.Findings |
                 Where-Object Category -eq 'BundledRuntime' |
                 ForEach-Object { @($_.RuntimeEntries) } |
-                Where-Object { $_ -and $_.CanAutoFix })
+                Where-Object { $_ })
+            foreach ($entry in @($bundledRuntimes | Where-Object { -not $_.CanAutoFix })) {
+                Write-MsixLog -Level Warning -Message "DeduplicateBundledRuntime: leaving the $($entry.Kind) runtime in '$($entry.RuntimeRoot)' as it is: $($entry.Blocker)"
+            }
+            $runtimeEntries = @($bundledRuntimes | Where-Object { $_.CanAutoFix })
             if ($runtimeEntries) {
                 $capturedRuntimes    = $runtimeEntries
                 $capturedFwName      = $RuntimeFrameworkName
@@ -714,7 +718,7 @@ function Invoke-MsixAutoFixFromAnalysis {
                                 }
                                 if ($removed -eq 0) { return $null }
                                 @{ RuntimesStripped = $removed }
-                            }.GetNewClosure()
+                            }
                         # 2) Wire the framework dependency (+ env preset per Kind).
                         $kind = @($capturedRuntimes | Select-Object -First 1).Kind
                         $runtimePreset = 'None'
@@ -900,14 +904,28 @@ function Invoke-MsixAutoFixFromAnalysis {
     # ShellExt / AddLegacyContextMenu stage so any downstream detection sees
     # the merged declarations.
     if ($byCat.ContainsKey('NestedPackage') -and -not $IgnoreNestedPackages) {
-        $nested = @($Report.Findings | Where-Object Category -eq 'NestedPackage')
-        foreach ($n in $nested) {
-            $captured = $n.Evidence  # package-relative path of the nested .msix
+        $nestedPaths = @(foreach ($n in @($Report.Findings | Where-Object Category -eq 'NestedPackage')) {
+            if (-not $n.NestedPackages) {
+                # A hand-made report: Evidence is the path of the one nested package.
+                $n.Evidence
+                continue
+            }
+            foreach ($candidate in @($n.NestedPackages)) {
+                if ($candidate.CanMerge) { $candidate.Path }
+                else { Write-MsixLog -Level Warning -Message "Nested package '$($candidate.Path)' has no shell extension to merge; deploy it separately." }
+            }
+        })
+        if ($nestedPaths) {
+            # One stage for all of them: an Action runs after the plan is
+            # complete, so in one stage per package every Action would see the
+            # last path of a loop.
             $plan.Add([pscustomobject]@{
                 Stage  = 'ImportSparseShellExtension'
-                Reason = "Merge nested package '$captured' into outer manifest"
+                Reason = "Merge nested package(s) '$($nestedPaths -join "', '")' into outer manifest"
                 Action = {
-                    Import-MsixSparseShellExtension -PackagePath $current -NestedPackagePath $captured -SkipSigning
+                    foreach ($nestedPath in $nestedPaths) {
+                        Import-MsixSparseShellExtension -PackagePath $current -NestedPackagePath $nestedPath -SkipSigning
+                    }
                 }
             })
         }
@@ -1058,6 +1076,10 @@ function Invoke-MsixAutoFixFromAnalysis {
                         $dllKey = _MsixNormalizePackagePath -Path ([string]$server.VfsDllPath)
                         if (-not $dllKey -or -not $payload.Contains($dllKey)) {
                             Write-MsixLog -Level Warning -Message "AddComServer: skipping COM class $($server.Clsid): its DLL '$($server.VfsDllPath)' is no longer in the package."
+                            continue
+                        }
+                        if ($dllKey -notmatch '\.dll$') {
+                            Write-MsixLog -Level Warning -Message "AddComServer: skipping COM class $($server.Clsid): the manifest accepts only a .dll as its server, not '$($server.VfsDllPath)'."
                             continue
                         }
                         @{ Clsid = $server.Clsid; VfsDllPath = $server.VfsDllPath; ThreadingModel = $server.ThreadingModel }
@@ -1211,7 +1233,7 @@ function Invoke-MsixAutoFixFromAnalysis {
 
     if (-not $SkipSigning) {
         Write-MsixLog -Level Info -Message '==> Sign'
-        Invoke-MsixSigning -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
+        _MsixSignPackage -PackagePath $current -Pfx $Pfx -PfxPassword $PfxPassword
     } else {
         Write-MsixLog -Level Info -Message 'NoSign requested; package left unsigned.'
     }

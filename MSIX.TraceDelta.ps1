@@ -55,10 +55,12 @@ function _MsixLoadTraceFailureRows {
             }
         }
     } else {
-        # TraceFixup text log (.log / .txt)
-        $pfArgs = @{ Path = $Path }
-        if ($ProcessName) { $pfArgs['FunctionPattern'] = $ProcessName }
-        return @(Get-MsixTraceFailure @pfArgs)
+        # TraceFixup text log (.log / .txt). Its lines name no process, so
+        # there is nothing to filter: dropping rows here would hide failures.
+        if ($ProcessName) {
+            Write-MsixLog -Level Warning -Message "TraceDelta: '$Path' holds no process names, so -ProcessName '$ProcessName' is not applied to it."
+        }
+        return @(Get-MsixTraceFailure -Path $Path)
     }
 }
 

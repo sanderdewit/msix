@@ -560,6 +560,10 @@ Bundled templates (`Get-MsixStandardScript | Select-Object Name, Description`):
 > `Invoke-MsixPipeline` with `Signing.Skip = $true` to produce an unsigned
 > package for review before the final sign-off.
 
+> **Execution policy:** Windows clients allow no scripts by default, and the
+> script then does not run. Give the package a policy of its own:
+> `Add-MsixPsfV2 -PackagePath app.msix -Fixups @() -AppOptions @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }`.
+
 ---
 
 ## 19. App isolation (opt-in): AppContainer + AppSilo

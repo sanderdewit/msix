@@ -5,6 +5,63 @@
 AfterAll { Remove-Module MSIX -ErrorAction SilentlyContinue }
 
 # =============================================================================
+# Manifests that are valid, but shaped differently from the ones above
+# =============================================================================
+
+Describe 'Manifest changes on <What>' -Tag 'Integration' -ForEach @(
+    @{ What = 'a package with a device capability'
+       # The schema wants device capabilities after all others.
+       Ignorable = 'IgnorableNamespaces="uap rescap"'; Capabilities = '<Capabilities><rescap:Capability Name="runFullTrust" /><DeviceCapability Name="microphone" /></Capabilities>' }
+    @{ What = 'a package without a Capabilities element'     # only possible without full trust
+       Ignorable = 'IgnorableNamespaces="uap rescap"'; Capabilities = ''; EntryPoint = 'Other.App' }
+    @{ What = 'a package without IgnorableNamespaces'
+       Ignorable = ''; Capabilities = '<Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>' }
+) {
+    BeforeAll {
+        $script:ToolingAvailable = Test-MsixFixtureToolingAvailable
+        if (-not $script:ToolingAvailable) { return }
+        if (-not $EntryPoint) { $EntryPoint = 'Windows.FullTrustApplication' }
+        $manifest = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" $Ignorable>
+  <Identity Name="Other.Shape" Publisher="CN=Test" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties><DisplayName>Other</DisplayName><PublisherDisplayName>Test</PublisherDisplayName><Logo>Assets\logo.png</Logo></Properties>
+  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.22621.0" /></Dependencies>
+  <Resources><Resource Language="en-us" /></Resources>
+  <Applications>
+    <Application Id="App" Executable="App\app.exe" EntryPoint="$EntryPoint">
+      <uap:VisualElements DisplayName="Other" Description="x" BackgroundColor="transparent" Square150x150Logo="Assets\logo.png" Square44x44Logo="Assets\logo.png" />
+    </Application>
+  </Applications>
+  $Capabilities
+</Package>
+"@
+        $script:Shaped = (New-MsixTestFixture -OutputPath (Join-Path $TestDrive 'shaped.msix') -ManifestXml $manifest -Executable 'App\app.exe').PackagePath
+    }
+    BeforeEach { if (-not $script:ToolingAvailable) { Set-ItResult -Skipped -Because 'MakeAppx not available on this host.' } }
+
+    # MakeAppx checks the manifest against the schema, so a wrong place for an
+    # element fails the repack.
+    It '<Command> gives a package MakeAppx accepts' -ForEach @(
+        @{ Command = 'Add-MsixCapability'; With = @{ Names = 'allowElevation', 'internetClient', 'documentsLibrary' }; Expected = 'allowElevation', 'internetClient', 'documentsLibrary' }
+        @{ Command = 'Add-MsixAppIsolation'; With = @{ Capabilities = 'privateNetworkClientServer', 'webcam' }; Expected = 'privateNetworkClientServer', 'webcam' }
+        @{ Command = 'Set-MsixFileSystemWriteVirtualization'; With = @{}; Expected = 'unvirtualizedResources' }
+        @{ Command = 'Add-MsixAlias'; With = @{}; Expected = @() }
+    ) {
+        $out = Join-Path $TestDrive "$Command.msix"
+        & $Command -PackagePath $script:Shaped -OutputPath $out -SkipSigning @With 6>$null
+        [xml]$m = Get-MsixManifest -Path $out
+        $names = @($m.SelectNodes("/*/*[local-name()='Capabilities']/*") | ForEach-Object { $_.GetAttribute('Name') })
+        foreach ($name in $Expected) { $names | Should -Contain $name }
+        if ($What -match 'device') { $names | Should -Contain 'microphone' }
+        # Every prefix a command added is one an older Windows may ignore.
+        $m.Package.GetAttribute('IgnorableNamespaces') -split ' ' | Where-Object { $_ } | ForEach-Object { $m.Package.GetNamespaceOfPrefix($_) | Should -Not -BeNullOrEmpty }
+    }
+}
+
+# =============================================================================
 # Add-MsixCapability
 # =============================================================================
 
@@ -272,7 +329,9 @@ Describe 'Remove-MsixUninstallerArtifact end-to-end (real package + hive)' -Tag 
         Test-Path -LiteralPath $out | Should -BeTrue -Because 'previous test must have produced the cleaned package'
 
         $expandDir  = Join-Path -Path $script:UninstDir -ChildPath 'expanded'
-        Expand-Archive -LiteralPath $out -DestinationPath $expandDir -Force
+        # Expand-Archive on Windows PowerShell 5.1 takes only a .zip.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($out, $expandDir)
 
         $uninstExe = Join-Path -Path $expandDir -ChildPath 'VFS\ProgramFilesX64\App\uninstall.exe'
         Test-Path -LiteralPath $uninstExe | Should -BeFalse -Because 'uninstall.exe must have been removed from the package'
@@ -285,7 +344,8 @@ Describe 'Remove-MsixUninstallerArtifact end-to-end (real package + hive)' -Tag 
 
         # Reuse the expanded directory from the previous test if it exists.
         if (-not (Test-Path -LiteralPath $expandDir)) {
-            Expand-Archive -LiteralPath $out -DestinationPath $expandDir -Force
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($out, $expandDir)
         }
 
         $datPath = Join-Path -Path $expandDir -ChildPath 'Registry.dat'

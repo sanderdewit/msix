@@ -71,6 +71,27 @@ Describe 'msixbundle handling (issue #125)' -Tag 'Integration' {
         $r.PackagesPassedThrough | Should -Be 1
     }
 
+    It 'Invoke-MsixBundleOperation <What>' -ForEach @(
+        @{ What = 'keeps the version of the bundle';           Old = '5.6.7.0';     Bump = $false; Expected = '5.6.7.0' }
+        @{ What = 'follows a higher version of the packages';  Old = '1.0.0.0';     Bump = $true;  Expected = '1.0.1.0' }
+        @{ What = 'keeps a version above that of the packages'; Old = '2026.1.2.3'; Bump = $true;  Expected = '2026.1.2.3' }
+        @{ What = 'takes -BundleVersion';                      Old = '5.6.7.0';     Bump = $false; Expected = '5.6.8.0'; With = @{ BundleVersion = '5.6.8.0' } }
+    ) {
+        if (-not $With) { $With = @{} }
+        $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'ver-base.msix')
+        $bundle = Join-Path $script:Dir 'ver.msixbundle'
+        $null = New-MsixBundle -PackagePaths $fx.PackagePath -OutputPath $bundle -BundleVersion $Old -SkipSigning 6>$null
+        $operation = if ($Bump) { { param($pkg) Update-MsixPackageVersion -PackagePath $pkg -Component Build -SkipSigning } }
+                     else       { { param($pkg) Add-MsixCapability -PackagePath $pkg -Names internetClient -SkipSigning } }
+        $log = Invoke-MsixBundleOperation -BundlePath $bundle -Operation $operation -SkipSigning @With 6>&1 | Out-String -Width 4096
+        $log | Should -Not -Match '\[Warning\]'
+
+        $folder = Join-Path $script:Dir ([guid]::NewGuid().ToString('N'))
+        $null = Expand-MsixBundle -BundlePath $bundle -Destination $folder 6>$null
+        [xml]$m = Get-Content -LiteralPath (Join-Path $folder 'AppxMetadata\AppxBundleManifest.xml') -Raw
+        $m.Bundle.Identity.Version | Should -Be $Expected
+    }
+
     It 'writes to -OutputPath without touching the original bundle' {
         $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'out-base.msix')
         $bundle = Join-Path $script:Dir 'out.msixbundle'

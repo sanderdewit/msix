@@ -125,7 +125,7 @@ Describe 'Remove-MsixPsf and Add-MsixSplashScreen next to a config.json of the a
         Remove-MsixPsf -PackagePath $p -SkipSigning
         $r = Read-TestPackage -Path $p
         @($r.Exe.Values) | Should -Be 'App\a.exe', 'Tools\b.exe'
-        @($r.Files | Sort-Object) | Should -Be @($before.Files | Sort-Object)
+        $r.Files | Should -Be $before.Files
         $r.Text['Aaa\config.json'] | Should -Be $script:OwnFile.Content
     }
 

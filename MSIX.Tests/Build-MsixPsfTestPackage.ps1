@@ -76,7 +76,8 @@ function Read-TestPackage {
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
         $result = @{ Files = @(); Exe = [ordered]@{}; Text = @{}; Config = $null; ConfigPath = $null }
-        foreach ($entry in $zip.Entries) {
+        # Sorted: MakeAppx packs on several threads, so the order in the package differs per run.
+        foreach ($entry in @($zip.Entries | Sort-Object -Property FullName)) {
             $name = [Uri]::UnescapeDataString($entry.FullName).Replace('/', '\')
             if ($name -match '^(?:\[Content_Types\]\.xml|AppxBlockMap\.xml|AppxMetadata\\)') { continue }
             $result.Files += $name

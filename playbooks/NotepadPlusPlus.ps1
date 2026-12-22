@@ -7,7 +7,7 @@
 
 @{
     Name        = 'Notepad++'
-    Description = 'Merge NppShell sparse package, declare modern context menu, carve-out plugin/themes/userDefineLangs, strip uninstaller artefacts.'
+    Description = 'Merge NppShell sparse package, declare modern context menu, let Notepad++ write in its own folder (plugins, themes, userDefineLangs), strip uninstaller artefacts.'
 
     Match = @{
         IdentityName     = '^Notepad(\+\+)?$'
@@ -22,21 +22,9 @@
            }
         }
 
-        @{ Cmdlet = 'Set-MsixFileSystemWriteVirtualization'
-           Args   = @{
-               # Carve-outs so plugin/theme/language extensibility survives
-               # under MSIX containerisation (writes pass through to the real
-               # filesystem instead of vanishing into a per-user shadow).
-               ExcludedDirectories = @(
-                   '$(KnownFolder:LocalAppData)'
-                   '$(KnownFolder:RoamingAppData)'
-                   'VFS/ProgramFilesX64/Notepad++/plugins'
-                   'VFS/ProgramFilesX64/Notepad++/themes'
-                   'VFS/ProgramFilesX64/Notepad++/userDefineLangs'
-                   'VFS/ProgramFilesX64/Notepad++/localization'
-               )
-           }
-        }
+        # Plugins, themes and languages that the user adds go next to the
+        # program, where Windows denies an app to write.
+        @{ Cmdlet = 'Set-MsixInstalledLocationVirtualization'; Args = @{} }
 
         @{ Cmdlet = 'Remove-MsixUpdaterArtifact';    Args = @{} }
         @{ Cmdlet = 'Remove-MsixUninstallerArtifact'; Args = @{} }

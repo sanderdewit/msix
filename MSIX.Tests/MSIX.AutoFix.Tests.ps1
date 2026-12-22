@@ -36,21 +36,19 @@ Describe 'Invoke-MsixAutoFixFromAnalysis planner' -Tag 'AutoFix' {
         $stub = [pscustomobject]@{
             PackagePath = 'C:\nope.msix'
             Findings    = @(
-                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:FileSystemWriteVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
-                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:RegistryWriteVirtualization';   Symptom='x'; Recommendation='y'; Evidence='z' }
+                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:InstalledLocationVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
             )
             SuggestedFixups = @()
         }
         $r = Invoke-MsixAutoFixFromAnalysis -Report $stub -DryRun
-        $r.Plan.Stage | Should -Contain 'FileSystemWriteVirtualization'
-        $r.Plan.Stage | Should -Contain 'RegistryWriteVirtualization'
+        $r.Plan.Stage | Should -Be @('InstalledLocationVirtualization')
     }
 
     It 'Skips PSF when -PreferManifestOverPsf and a manifest fix covers the same symptom' {
         $stub = [pscustomobject]@{
             PackagePath = 'C:\nope.msix'
             Findings    = @(
-                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:FileSystemWriteVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
+                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:InstalledLocationVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
             )
             SuggestedFixups = @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' )
         }
@@ -62,7 +60,7 @@ Describe 'Invoke-MsixAutoFixFromAnalysis planner' -Tag 'AutoFix' {
         $stub = [pscustomobject]@{
             PackagePath = 'C:\nope.msix'
             Findings    = @(
-                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:FileSystemWriteVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
+                [pscustomobject]@{ Severity='Info'; Category='ManifestFix:InstalledLocationVirtualization'; Symptom='x'; Recommendation='y'; Evidence='z' }
             )
             SuggestedFixups = @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' )
         }
@@ -179,6 +177,98 @@ Describe 'Invoke-MsixAutoFixFromAnalysis planner' -Tag 'AutoFix' {
         $r.Plan.Stage | Should -Contain 'RemovePsfForIsolation'
         $r.Plan.Stage | Should -Contain 'AddAppIsolation'
         $r.Plan.Stage | Should -Not -Contain 'InjectPsf'
+    }
+}
+
+# From package and trace to report, plan and fixed package. Measured in Windows
+# Sandbox: an app can write in its own folder with
+# uap10:InstalledLocationVirtualization, not with
+# desktop6:FileSystemWriteVirtualization, and no manifest setting opens HKLM.
+Describe 'AutoFix lets the app write in its own folder' -Tag 'Integration' {
+
+    BeforeAll {
+        . (Join-Path -Path $PSScriptRoot -ChildPath 'Build-MsixTestFixture.ps1')
+        $script:HaveMakeAppx = Test-MsixFixtureToolingAvailable
+        $script:Work = Join-Path -Path $TestDrive -ChildPath 'writes'
+        $null = New-Item -ItemType Directory -Path $script:Work -Force
+        $script:Reports = @{}
+
+        # The report on a package with these files and this trace; made once.
+        function script:Get-WriteReport {
+            param([string[]]$Files, [string[]]$Trace)
+            $key = ($Files + $Trace) -join '|'
+            if (-not $script:Reports.ContainsKey($key)) {
+                $name = Join-Path $script:Work "app$($script:Reports.Count)"
+                $payload = @(foreach ($f in $Files) { @{ Path = "VFS\ProgramFilesX64\App\$f"; Content = 'x' } })
+                $source = @{ PackagePath = (New-MsixTestFixture -OutputPath "$name.msix" -Files $payload).PackagePath }
+                if ($Trace) {
+                    $source.TraceLogPath = "$name.log"
+                    Set-Content -LiteralPath $source.TraceLogPath -Encoding UTF8 -Value @($Trace | ForEach-Object { "[00:00:01.234 8472:A1B] $_" })
+                }
+                $script:Reports[$key] = Get-MsixCompatibilityReport @source 6>$null
+            }
+            return $script:Reports[$key]
+        }
+    }
+    BeforeEach {
+        if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx not available.' }
+        $script:Applied = @()
+        Mock -ModuleName MSIX Add-MsixPsfV2 {
+            foreach ($f in $Fixups) { $script:Applied += "$($f.dll) $($f.config.redirectedPaths.packageRelative | ForEach-Object { $_.base })".Trim() }
+        }
+    }
+
+    It '<Name>' -ForEach @(
+        @{ Name = 'files that look writable: the manifest setting'
+           Files = 'app.log'; Stages = 'InstalledLocationVirtualization' }
+        @{ Name = 'a denied write in a trace: the manifest setting'
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED'
+           Stages = 'InstalledLocationVirtualization' }
+        @{ Name = 'a plugin folder: the manifest setting'
+           Files = 'plugins\tool\tool.dll'; Stages = 'InstalledLocationVirtualization' }
+        @{ Name = 'a denied write under HKLM: PSF, and no manifest setting'
+           Trace = 'RegCreateKeyExW: HKLM\SOFTWARE\App -> ACCESS_DENIED'
+           Stages = 'InjectPsf'; Psf = 'RegLegacyFixups.dll' }
+        @{ Name = 'all of it: the setting once, and PSF for HKLM only'
+           Files = 'app.log', 'plugins\tool\tool.dll'
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED', 'RegCreateKeyExW: HKLM\SOFTWARE\App -> ACCESS_DENIED'
+           Stages = 'InstalledLocationVirtualization', 'InjectPsf'; Psf = 'RegLegacyFixups.dll' }
+        @{ Name = '-LegacyPluginFix: PSF for the plugin folder, the setting for the rest'
+           Files = 'app.log', 'plugins\tool\tool.dll'; With = @{ LegacyPluginFix = $true }
+           Stages = 'InstalledLocationVirtualization', 'PluginDirectory'; Psf = 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/plugins' }
+        @{ Name = '-AddAppIsolation: the setting, as an isolated app can write with it too, and no PSF'
+           Files = 'app.log', 'plugins\tool\tool.dll'; With = @{ AddAppIsolation = $true }
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED'
+           Stages = 'InstalledLocationVirtualization', 'AddAppIsolation' }
+        @{ Name = '-PreferManifestOverPsf $false, files that look writable: PSF for their folder'
+           Files = 'app.log'; With = @{ PreferManifestOverPsf = $false }
+           Stages = 'InjectPsf'; Psf = 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/' }
+        @{ Name = '-PreferManifestOverPsf $false, a denied write: PSF for that folder'
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\App\Data\log.txt -> ACCESS_DENIED'; With = @{ PreferManifestOverPsf = $false }
+           Stages = 'InjectPsf'; Psf = 'FileRedirectionFixup.dll App/Data/' }
+        @{ Name = '-PreferManifestOverPsf $false, a plugin folder: PSF for it'
+           Files = 'plugins\tool\tool.dll'; With = @{ PreferManifestOverPsf = $false }
+           Stages = 'PluginDirectory'; Psf = 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/plugins' }
+    ) {
+        # From $_: a case leaves out what it has not.
+        $case    = $_
+        $options = if ($case.With) { $case.With } else { @{} }
+        $fixed   = Join-Path $script:Work 'fixed.msix'
+        $r = Invoke-MsixAutoFixFromAnalysis -Report (Get-WriteReport -Files $case.Files -Trace $case.Trace) @options -OutputPath $fixed -SkipSigning -Confirm:$false 6>$null
+
+        # The package has no alias, so there is a stage for that too.
+        @($r.Plan.Stage | Where-Object { $_ -ne 'AddAliases' }) | Should -Be @($case.Stages)
+        $script:Applied -join '; ' | Should -Be ($case.Psf -join '; ')
+        $manifest = Get-MsixManifest -Path $fixed
+        @($manifest.SelectNodes("/*/*[local-name()='Extensions']/*[@Category='windows.installedLocationVirtualization']")).Count | Should -Be ([int]('InstalledLocationVirtualization' -in $case.Stages))
+        @($manifest.SelectNodes("//*[contains(local-name(), 'WriteVirtualization')]")).Count | Should -Be 0
+    }
+
+    It 'has nothing left to do for a package that it fixed' {
+        $fixed = Join-Path $script:Work 'again.msix'
+        $null = Invoke-MsixAutoFixFromAnalysis -Report (Get-WriteReport -Files 'app.log', 'plugins\tool\tool.dll') -OutputPath $fixed -SkipSigning -Confirm:$false 6>$null
+        $again = Get-MsixCompatibilityReport -PackagePath $fixed 6>$null
+        @((Invoke-MsixAutoFixFromAnalysis -Report $again -DryRun 6>$null).Plan) | Should -BeNullOrEmpty
     }
 }
 

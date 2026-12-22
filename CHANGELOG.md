@@ -5,6 +5,74 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.8 - 2026-12-22 — The setting that lets an app write in its own folder
+
+Windows does not let a packaged app write next to its own program. For that, the compatibility
+report advised `Set-MsixFileSystemWriteVirtualization`, and AutoFix applied it. The write still
+fails with it: that setting only decides where writes to AppData go. The one that works is
+`Set-MsixInstalledLocationVirtualization`. The report and AutoFix use it now, and the help and the
+documentation that gave the old advice are corrected.
+
+### Fixed: the report and AutoFix
+
+- **Files that look writable, such as logs and settings next to the program**: the finding, the
+  printed commands and AutoFix name `Set-MsixInstalledLocationVirtualization`. A package that has it
+  no longer gets the finding. A package that only has the AppData setting does.
+- **A denied write in a trace or a Process Monitor capture.** The report suggested the setting that
+  does not help, also for a file that the app only looked for, and AutoFix did nothing with it. A
+  denied write in the package's own folder leads to the setting that works now, unless the package
+  has it already. PSF FileRedirection is suggested next to it, for the folder where the write was
+  denied.
+- **A denied write got lost in a trace** when the app had looked for the same file before, or was
+  denied a file with that name in another folder. `ConvertFrom-MsixTraceToFinding` kept only the
+  first row of each file name.
+- **Plugin, theme and language folders.** AutoFix opened up AppData and added PSF. The app could
+  then save a plugin, but not load it when it is a DLL. The manifest setting does both, without
+  PSF, also for an isolated app: with `-AddAppIsolation`, AutoFix skipped these folders. The command
+  in the finding named the folder in `-ExcludedDirectories`, which only takes AppData folders.
+- **HKLM.** The report suggested `Set-MsixRegistryWriteVirtualization`, which is about HKCU. No
+  manifest setting makes HKLM writable, so the report only suggests PSF `RegLegacyFixups`.
+- **`-PreferManifestOverPsf $false`** left files that look writable without any fix. Use it for a
+  package that must also work on Windows 10 before 2004 (build 19041): the app then writes in its
+  own folder through PSF FileRedirection.
+- **`New-MsixPsfFileRedirectionConfig -Base ''`** was refused. A program in the package root needs it.
+  It stands for the whole package except `VFS`: to PSF, every path on the PC is a path under `VFS`,
+  and it would also redirect what the user saves in, say, Documents.
+- The Notepad++ playbook uses the setting that works.
+
+### Measured
+
+Windows Sandbox (build 26100), a test program that writes as a user without administrator rights:
+
+| | Its own folder | A DLL it saves there | `C:\Program Files\<app>`, `C:\ProgramData\<app>` |
+|---|---|---|---|
+| No setting, or `Set-MsixFileSystemWriteVirtualization` | access denied | - | fails |
+| `Set-MsixInstalledLocationVirtualization` | works | loads | fails |
+| PSF FileRedirectionFixup for that folder | works | does not load | works |
+
+With PSF, a program that is not under `VFS` in the package cannot write in a folder that it makes
+itself.
+
+With `Set-MsixInstalledLocationVirtualization`, what the app writes in `%APPDATA%` goes to the user's
+real folder instead of a private copy: other programs see it, and it stays behind when the package
+is removed. `%LOCALAPPDATA%` stays private. (`Set-MsixFileSystemWriteVirtualization`, which AutoFix
+applied before, does this to both.) After an update that adds the setting, the app still finds its
+private files.
+
+An isolated app (AppContainer or AppSilo) can write in its own folder with the setting, and not
+without it.
+
+### Changed
+
+- The finding `ManifestFix:FileSystemWriteVirtualization` is called
+  `ManifestFix:InstalledLocationVirtualization` now, and so is its SARIF rule. AutoFix does not know
+  the old name: make a report from an older version again.
+- AutoFix has one stage for all of this, `InstalledLocationVirtualization`. The stages
+  `FileSystemWriteVirtualization` and `RegistryWriteVirtualization` are gone, and `PluginDirectory`
+  is only there for PSF (`-LegacyPluginFix` or `-PreferManifestOverPsf $false`).
+- The suggested PSF FileRedirection covers every file in the folder (`.*`), not only `.log`, `.tmp`
+  and `.cache`.
+
 ## v0.75.7 - 2026-12-22 — Bug fixes from a review of the whole module
 
 A review of 0.75.6 found 25 bugs. This release fixes them, and the related ones that turned up

@@ -26,6 +26,13 @@ Describe 'Limitations knowledge base' -Tag 'Limitations' {
         $r | ForEach-Object { $_.Source | Should -Be 'msft-docs' }
     }
 
+    It 'names what works for writes in the package folder and under HKLM' {
+        (Get-MsixLimitation -Id 'install-dir-readonly').Workaround | Should -Match 'Set-MsixInstalledLocationVirtualization.*PSF FileRedirectionFixup'
+        $hklm = Get-MsixLimitation -Id 'hklm-redirected'
+        $hklm.Workaround | Should -Match 'No manifest setting.*RegLegacyFixups'
+        "$($hklm.Title) $($hklm.Description)" | Should -Not -Match 'redirected|diverted'
+    }
+
     It 'Every entry has the required fields' {
         foreach ($e in Get-MsixLimitation) {
             $e.Id          | Should -Not -BeNullOrEmpty

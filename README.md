@@ -392,9 +392,9 @@ Alternatives to PSF for symptoms the modern manifest schema handles natively
 
 | Cmdlet | Schema | Min OS | Replaces |
 |---|---|---|---|
-| `Set-MsixFileSystemWriteVirtualization` | desktop6 | 19041 | PSF FileRedirection (broad) |
-| `Set-MsixRegistryWriteVirtualization` | desktop6 | 19041 | RegLegacy Hklm2Hkcu (broad) |
-| `Set-MsixInstalledLocationVirtualization` | uap10 | 19041 | FRF + update-time policy |
+| `Set-MsixInstalledLocationVirtualization` | uap10 | 19041 | PSF FileRedirection, for an app that writes in its own folder |
+| `Set-MsixFileSystemWriteVirtualization` | desktop6 | 19041 | nothing: the app uses the user's real AppData instead of its private copy |
+| `Set-MsixRegistryWriteVirtualization` | desktop6 | 19041 | nothing: the app uses the user's real HKCU instead of its private copy |
 | `Add-MsixLoaderSearchPathOverride` | uap6 | 17134 | DynamicLibraryFixup |
 | `Add-MsixFirewallRule` | desktop2 | 15063 | post-install netsh |
 | `Add-MsixStartupTask` | uap5 | 15063 | HKLM/HKCU `\Run` keys |

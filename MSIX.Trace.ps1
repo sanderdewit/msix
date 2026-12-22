@@ -217,8 +217,9 @@ function ConvertFrom-MsixTraceToFinding {
           - Registry HKLM + access denied      => RegLegacyFixups
           - LoadLibrary failure                => DynamicLibraryFixup (manual)
 
-        Findings are deduplicated by (Category + leaf path). Rows that
-        don't fit any category are dropped.
+        There is one finding per category and file name, and one per path where
+        access was denied: an app often looks for its log before it creates it.
+        Rows that don't fit any category are dropped.
 
     .PARAMETER Failures
         Output of Get-MsixTraceFailure. Accepts pipeline input.
@@ -273,8 +274,9 @@ function ConvertFrom-MsixTraceToFinding {
             }
             if (-not $category) { continue }
 
-            $leaf = Split-Path -Path $f.Path -Leaf -ErrorAction SilentlyContinue
-            $key  = "$category|$leaf"
+            $denied = $f.Result -match 'ACCESS[ _]?DENIED'
+            $name   = if ($denied) { $f.Path } else { Split-Path -Path $f.Path -Leaf -ErrorAction SilentlyContinue }
+            $key    = "$category|$denied|$name"
             if ($seen.ContainsKey($key)) { continue }
             $seen[$key] = $true
 

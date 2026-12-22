@@ -184,7 +184,9 @@ Describe 'Playbook bus' -Tag 'Playbooks' {
 
             [xml]$m = Get-MsixManifest -Path $package
             $m.SelectSingleNode("//*[local-name()='Class' and @Id='$clsid']").GetAttribute('Path') | Should -Be "$folder\contextMenu\NppShell.dll"
-            $m.SelectSingleNode("//*[local-name()='FileSystemWriteVirtualization']")              | Should -Not -BeNullOrEmpty
+            # Notepad++ may write in its own folder; its AppData stays private.
+            $m.SelectSingleNode("//*[local-name()='InstalledLocationVirtualization']")            | Should -Not -BeNullOrEmpty
+            $m.SelectSingleNode("//*[local-name()='FileSystemWriteVirtualization']")              | Should -BeNullOrEmpty
             $files = & (Get-Module MSIX) { param($p) _MsixGetPackagePayloadPath -PackagePath $p } $package
             $files | Should -Contain "$folder\notepad++.exe"
             $files | Should -Not -Contain "$folder\contextMenu\NppShell.msix"

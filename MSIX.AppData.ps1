@@ -29,6 +29,10 @@ function Get-MsixContainerAppData {
             LocalCache\Roaming     <- maps to %AppData% (Roaming)
             LocalCache\Temp        <- maps to %Temp%
 
+        A package with uap10:InstalledLocationVirtualization is different: it
+        writes in the real %AppData% (Roaming), unless the user already has files
+        in LocalCache\Roaming.
+
         This function returns those four paths for the named package.
 
     .PARAMETER PackageName

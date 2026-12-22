@@ -135,7 +135,7 @@ function New-MsixFinding {
     .PARAMETER Category
         Stable identifier — the same string SARIF emits as ruleId
         (prefixed with 'MSIX.'). Examples: 'WorkingDirectory',
-        'ManifestFix:FileSystemWriteVirtualization', 'ShellExt'.
+        'ManifestFix:InstalledLocationVirtualization', 'ShellExt'.
 
     .PARAMETER Severity
         Analyst's classification of impact. One of Error / Warning /

@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.7'
+    ModuleVersion     = '0.75.8'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,26 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.8 (the setting that lets an app write in its own folder)
+
+FIXED: for an app that may not write in its own folder, the report advised
+Set-MsixFileSystemWriteVirtualization and AutoFix applied it. The write still
+fails with it: it is about AppData only. Both use
+Set-MsixInstalledLocationVirtualization now (Windows 10 2004 and later), for
+files that look writable, a denied write in a trace, and plugin folders. A DLL
+that the app saves there loads, which it does not with PSF. What the app writes
+in %APPDATA% stays behind when the package is removed.
+
+FIXED: the report suggested Set-MsixRegistryWriteVirtualization for a denied
+write under HKLM. That is about HKCU. Only PSF RegLegacyFixups helps there.
+
+For Windows 10 before 2004, pass -PreferManifestOverPsf $false: AutoFix then
+uses PSF FileRedirection for the app's own folder.
+
+CHANGED: the finding ManifestFix:FileSystemWriteVirtualization is now
+ManifestFix:InstalledLocationVirtualization, also in SARIF, and AutoFix has one
+stage with that name. Make a report from an older version again.
+
 ## v0.75.7 (bug fixes from a review of the whole module)
 
 FIXED: signing without -Pfx. Every cmdlet that changes a package failed after

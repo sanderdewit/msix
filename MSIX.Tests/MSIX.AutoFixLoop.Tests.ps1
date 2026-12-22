@@ -53,7 +53,7 @@ Describe 'Invoke-MsixAutoFixLoop' -Tag 'Integration' {
         Mock -ModuleName MSIX Get-MsixCompatibilityReport {
             [pscustomobject]@{
                 PackagePath     = $PackagePath
-                Findings        = @([pscustomobject]@{ Severity = 'Info'; Category = 'ManifestFix:RegistryWriteVirtualization'; Symptom = 'x'; Recommendation = 'y'; Evidence = 'z'; AppId = $null })
+                Findings        = @([pscustomobject]@{ Severity = 'Info'; Category = 'ManifestFix:InstalledLocationVirtualization'; Symptom = 'x'; Recommendation = 'y'; Evidence = 'z'; AppId = $null })
                 SuggestedFixups = @()
             }
         }
@@ -61,6 +61,20 @@ Describe 'Invoke-MsixAutoFixLoop' -Tag 'Integration' {
         Remove-Item -LiteralPath $r.RunDirectory -Recurse -Force
         $r.StopReason   | Should -Be 'NoNewFixes'
         $r.Passes.Count | Should -Be 2
+    }
+
+    It 'a denied write in a trace: the manifest setting, and no PSF in the next pass' {
+        # The next pass reads the same trace, from before the setting.
+        $log = Join-Path $script:Work 'trace.log'
+        Set-Content -LiteralPath $log -Encoding UTF8 -Value '[00:00:01.234 8472:A1B] CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED'
+        Mock -ModuleName MSIX Add-MsixPsfV2 { }
+        $out = Join-Path $script:Work 'traced.msix'
+        $r = Invoke-MsixAutoFixLoop -PackagePath $script:App -OutputPath $out -TraceLogPath $log -SkipSigning -Confirm:$false 6>$null
+        Remove-Item -LiteralPath $r.RunDirectory -Recurse -Force
+        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 0 -Exactly
+        $r.Passes.Count           | Should -Be 2
+        $r.Passes[1].StageCount   | Should -Be 0
+        (Get-MsixManifest -Path $out).OuterXml | Should -Match 'windows\.installedLocationVirtualization'
     }
 
     It '<Label> with -OutputPath shows the plan and changes nothing' -ForEach @(

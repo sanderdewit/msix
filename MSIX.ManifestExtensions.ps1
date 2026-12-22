@@ -8,11 +8,11 @@
 # Coverage:
 #
 #   Properties-level (under <Package><Properties> — NOT <Extensions>):
-#     Set-MsixFileSystemWriteVirtualization   desktop6  (Win10 19041+)  ← flag + virtualization:ExcludedDirectories
-#     Set-MsixRegistryWriteVirtualization     desktop6  (Win10 19041+)  ← flag + virtualization:ExcludedKeys
+#     Set-MsixFileSystemWriteVirtualization   desktop6  (Win10 19041+)  ← AppData only: flag + virtualization:ExcludedDirectories
+#     Set-MsixRegistryWriteVirtualization     desktop6  (Win10 19041+)  ← HKCU only: flag + virtualization:ExcludedKeys
 #
 #   Package-level extensions (under <Package><Extensions>):
-#     Set-MsixInstalledLocationVirtualization uap10     (Win10 19041+)  ← schema: Package-level only
+#     Set-MsixInstalledLocationVirtualization uap10     (Win10 19041+)  ← the app's own folder; schema: Package-level only
 #     Add-MsixFontExtension                   uap4      (Win10 14393+)  ← schema: Package-level only
 #
 #   Application-level extensions (under <Application><Extensions>):
@@ -266,16 +266,22 @@ function _MsixGetOrCreateApplicationExtensions {
 function Set-MsixFileSystemWriteVirtualization {
     <#
     .SYNOPSIS
-        Disables (default) or enables filesystem write virtualization for the
-        package, with optional excluded directories.
+        Lets the app write in the user's real AppData instead of its private
+        copy (default), or switches the private copy on again.
 
     .DESCRIPTION
-        Sets <desktop6:FileSystemWriteVirtualization> inside <Properties>
-        to 'disabled' by default (MSIX enables write virtualization out of the
-        box; for most converted Win32 apps the right fix is to disable it so
-        writes reach the real file system).
+        Windows gives a packaged app a private AppData: what the app writes
+        there lands under %LOCALAPPDATA%\Packages\<family>\LocalCache, other
+        programs do not see it, and it is removed with the package. This cmdlet
+        sets <desktop6:FileSystemWriteVirtualization> inside <Properties> to
+        'disabled': the app then writes in the user's real AppData, and those
+        files stay behind when the package is removed.
 
         Pass -Enable to write 'enabled' instead.
+
+        It does NOT let the app write in its own folder under
+        C:\Program Files\WindowsApps; that stays access denied. Use
+        Set-MsixInstalledLocationVirtualization for that.
 
         When -ExcludedDirectories is supplied (default: LocalAppData +
         RoamingAppData), a <virtualization:FileSystemWriteVirtualization> element
@@ -298,10 +304,12 @@ function Set-MsixFileSystemWriteVirtualization {
         Write 'enabled' instead of the default 'disabled'.
 
     .PARAMETER ExcludedDirectories
-        Paths excluded from virtualization. Defaults to LocalAppData and
-        RoamingAppData — the same defaults as the MSIX Packaging Tool.
-        Use KnownFolder tokens (e.g. '$(KnownFolder:LocalAppData)') or
-        VFS-relative paths. Pass @() to suppress excluded-dirs entirely.
+        AppData folders excluded from virtualization. Defaults to LocalAppData
+        and RoamingAppData — the same defaults as the MSIX Packaging Tool.
+        Use KnownFolder tokens, with or without a subfolder:
+        '$(KnownFolder:RoamingAppData)\Contoso'. The schema has no way to name a
+        folder of the package itself; such a path is skipped with a warning.
+        Pass @() to suppress excluded-dirs entirely.
 
     .PARAMETER OutputPath
         See Add-MsixPsfV2.
@@ -315,13 +323,13 @@ function Set-MsixFileSystemWriteVirtualization {
     .PARAMETER PfxPassword
         See Add-MsixPsfV2.
     .EXAMPLE
-        # Disable write virtualization (the standard MSIX-conversion fix):
+        # Share AppData with programs outside the package:
         Set-MsixFileSystemWriteVirtualization -PackagePath app.msix -Pfx cert.pfx -PfxPassword 'P@ss'
 
     .EXAMPLE
-        # Disable with a custom extra exclusion:
+        # Name one folder:
         Set-MsixFileSystemWriteVirtualization -PackagePath app.msix `
-            -ExcludedDirectories '$(KnownFolder:LocalAppData)','$(KnownFolder:RoamingAppData)','VFS/ProgramFilesX64/App/Cache' `
+            -ExcludedDirectories '$(KnownFolder:RoamingAppData)\Contoso' `
             -Pfx cert.pfx -PfxPassword 'P@ss'
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -391,7 +399,7 @@ function Set-MsixFileSystemWriteVirtualization {
             if ($knownFolderRx.IsMatch($norm)) {
                 if (-not $validDirs.Contains($norm)) { $validDirs.Add($norm) }
             } else {
-                Write-MsixLog -Level Warning -Message "Skipping ExcludedDirectory '$dir': virtualization:ExcludedDirectory only accepts a `$(KnownFolder:Name)[\subpath] token, not an install-relative/VFS path. Use the PSF FileRedirection route (Add-MsixPsfV2 / -LegacyPluginFix) for install-directory passthrough."
+                Write-MsixLog -Level Warning -Message "Skipping ExcludedDirectory '$dir': virtualization:ExcludedDirectory only accepts a `$(KnownFolder:Name)[\subpath] token, not an install-relative/VFS path. Use Set-MsixInstalledLocationVirtualization to let the app write in its own folder."
             }
         }
 
@@ -420,15 +428,21 @@ function Set-MsixFileSystemWriteVirtualization {
 function Set-MsixRegistryWriteVirtualization {
     <#
     .SYNOPSIS
-        Disables (default) or enables registry write virtualization for the
-        package, with optional excluded registry keys.
+        Lets the app write in the user's real HKCU instead of its private copy
+        (default), or switches the private copy on again.
 
     .DESCRIPTION
-        Sets <desktop6:RegistryWriteVirtualization> inside <Properties>
-        to 'disabled' by default (MSIX enables registry write virtualization out
-        of the box; for most converted Win32 apps the fix is to disable it).
+        What a packaged app writes in HKCU goes to a private copy that other
+        programs do not see and that is removed with the package. This cmdlet
+        sets <desktop6:RegistryWriteVirtualization> inside <Properties> to
+        'disabled': the app then writes in the user's real HKCU, and the keys
+        stay behind when the package is removed.
 
         Pass -Enable to write 'enabled' instead.
+
+        It changes nothing under HKLM: a key that the package ships stays
+        read-only, and other keys need the rights they always need. PSF can
+        help there, see New-MsixPsfRegLegacyConfig.
 
         When -ExcludedKeys is supplied, a <virtualization:RegistryWriteVirtualization>
         element is also written in <Properties> with the excluded key list.
@@ -553,29 +567,49 @@ function Set-MsixRegistryWriteVirtualization {
 function Set-MsixInstalledLocationVirtualization {
     <#
     .SYNOPSIS
-        Adds (or removes) the uap10:InstalledLocationVirtualization extension,
-        making writes to the install dir survive at a per-user location with
-        explicit update-time policy.
+        Lets the app write in its own folder, by adding the
+        uap10:InstalledLocationVirtualization extension (-Disable removes it).
 
     .DESCRIPTION
-        Smarter than Set-MsixFileSystemWriteVirtualization for cases where you
-        need explicit control over what happens to user-modified, deleted, and
-        added files when the package is updated.
+        Without this extension an app gets access denied when it writes in its
+        own folder under C:\Program Files\WindowsApps. With it, Windows keeps
+        those writes per user and shows them to the app as if they were in that
+        folder: logs, settings, changed and deleted files, and plugins (a DLL
+        that the app saves there also loads). The files are in
+        %LOCALAPPDATA%\Packages\<family>\LocalCache\Local\Microsoft\WritablePackageRoot
+        and are removed with the package.
+
+        It also changes where the app's files in %APPDATA% (Roaming) go: to the
+        user's real folder instead of a private copy. Other programs see them
+        there, and they stay behind when the package is removed. A user who
+        already has private files from a version without the extension keeps
+        using those. %LOCALAPPDATA% stays private.
+
+        It is only for the folder of the package, the path that an app gets when
+        it asks Windows where it runs. An app that writes to a fixed path such as
+        C:\Program Files\<app> or C:\ProgramData\<app> needs PSF
+        FileRedirectionFixup (New-MsixPsfFileRedirectionConfig), and so does
+        Windows 10 before 2004.
 
         Min OS: Windows 10 2004 (build 19041+). MaxVersionTested is bumped
         automatically.
 
     .PARAMETER ModifiedItems
-        Each accepts 'keep' or 'reset'. Defaults:
-        ModifiedItems=keep, DeletedItems=reset, AddedItems=keep.
+        What an update of the package does with files that the app changed:
+        'keep' (default) or 'reset' (the files of the new version).
 
     .PARAMETER DeletedItems
-        Each accepts 'keep' or 'reset'. Defaults:
-        ModifiedItems=keep, DeletedItems=reset, AddedItems=keep.
+        What an update does with files that the app deleted: 'reset' (default)
+        or 'keep'. On Windows build 26100 they stay away with both.
 
     .PARAMETER AddedItems
-        Each accepts 'keep' or 'reset'. Defaults:
-        ModifiedItems=keep, DeletedItems=reset, AddedItems=keep.
+        What an update does with files that the app added: 'keep' (default) or
+        'reset'.
+
+    .EXAMPLE
+        # The app writes its log next to its program
+        Set-MsixInstalledLocationVirtualization -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
+
     .EXAMPLE
         Set-MsixInstalledLocationVirtualization -PackagePath app.msix `
             -DeletedItems keep -Pfx cert.pfx -PfxPassword 'P@ss'
@@ -2746,7 +2780,7 @@ function Set-MsixMutablePackageDirectory {
         requires the target directory name to be approved for Store
         distribution; enterprise sideload works when the capability is
         accepted at deploy time. Where that gate is a problem, stay with
-        Set-MsixFileSystemWriteVirtualization or PSF FileRedirection (see
+        Set-MsixInstalledLocationVirtualization or PSF FileRedirection (see
         TEST-PLAN Scenario 4).
 
     .PARAMETER PackagePath

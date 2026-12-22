@@ -32,13 +32,7 @@
 #       }
 #       Steps = @(
 #           @{ Cmdlet = 'Import-MsixSparseShellExtension'; Args = @{ NestedPackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix' } }
-#           @{ Cmdlet = 'Set-MsixFileSystemWriteVirtualization'; Args = @{ ExcludedDirectories = @(
-#                '$(KnownFolder:LocalAppData)',
-#                '$(KnownFolder:RoamingAppData)',
-#                'VFS/ProgramFilesX64/Notepad++/plugins'
-#                'VFS/ProgramFilesX64/Notepad++/themes'
-#                'VFS/ProgramFilesX64/Notepad++/userDefineLangs'
-#             ) } }
+#           @{ Cmdlet = 'Set-MsixInstalledLocationVirtualization'; Args = @{} }
 #           @{ Cmdlet = 'Remove-MsixUpdaterArtifact';  Args = @{} }
 #           @{ Cmdlet = 'Remove-MsixUninstallerArtifact'; Args = @{} }
 #       )

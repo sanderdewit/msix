@@ -100,5 +100,18 @@ Describe 'Trace Fixup parser' -Tag 'Trace' {
             $f2 = [pscustomobject]@{ Function='CreateFileW'; Path='C:\Program Files\WindowsApps\a.log'; Result='ACCESS_DENIED'; ProcessId=2; ThreadId='B' }
             @(ConvertFrom-MsixTraceToFinding -Failures @($f1, $f2)).Count | Should -Be 1
         }
+        It 'keeps a denied write after a search for the same file, in every folder' {
+            $app  = 'C:\Program Files\WindowsApps\App_1.0.0.0_x64__abc\VFS\ProgramFilesX64\App'
+            $rows = foreach ($path in "$app\app.log", "$app\logs\app.log") {
+                foreach ($result in 'NAME_NOT_FOUND', 'ACCESS_DENIED', 'ACCESS_DENIED') {
+                    [pscustomobject]@{ Function='CreateFileW'; Path=$path; Result=$result; ProcessId=1; ThreadId='A' }
+                }
+            }
+            (ConvertFrom-MsixTraceToFinding -Failures $rows).Symptom | Should -Be @(
+                "CreateFileW on '$app\app.log' returned NAME_NOT_FOUND"
+                "CreateFileW on '$app\app.log' returned ACCESS_DENIED"
+                "CreateFileW on '$app\logs\app.log' returned ACCESS_DENIED"
+            )
+        }
     }
 }

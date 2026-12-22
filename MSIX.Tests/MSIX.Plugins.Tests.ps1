@@ -11,7 +11,7 @@
                 Severity       = 'Info'
                 Category       = 'PluginDirectory'
                 Symptom        = "Likely runtime extension folder: $($d.Split('\')[-1])"
-                Recommendation = 'Set-MsixFileSystemWriteVirtualization ...'
+                Recommendation = 'Set-MsixInstalledLocationVirtualization ...'
                 Evidence       = $d
                 AppId          = $null
             }
@@ -44,38 +44,34 @@ Describe 'Plugin / extension-point detection + autofix' -Tag 'Plugins' {
         }
     }
 
-    Context 'Invoke-MsixAutoFixFromAnalysis PluginDirectory stage' {
-        It 'Adds the PluginDirectory stage for PluginDirectory findings' {
+    Context 'Invoke-MsixAutoFixFromAnalysis on plugin folders' {
+        It 'Lets the app write in its own folder, with one manifest change and no PSF' {
             $report = New-SamplePluginReport -Dirs 'VFS\ProgramFilesX64\App\plugins','VFS\ProgramFilesX64\App\themes' -ExtraCategories @()
             $r = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
-            $stage = @($r.Plan | Where-Object Stage -eq 'PluginDirectory') | Select-Object -First 1
-            $stage | Should -Not -BeNullOrEmpty
-            # Issue #81: the modern path now disables write-virtualization AND
-            # redirects install-dir folders via PSF (ExcludedDirectory cannot
-            # express install-relative paths).
-            $stage.Reason | Should -Match 'PSF FileRedirection'
-            $stage.Reason | Should -Match 'plugins'
-            $stage.Reason | Should -Match 'themes'
+            @($r.Plan.Stage) | Should -Be @('InstalledLocationVirtualization')
+            $r.Plan[0].Reason | Should -Match 'plugins'
+            $r.Plan[0].Reason | Should -Match 'themes'
         }
 
         It '-LegacyPluginFix switches to the PSF FileRedirection route' {
             $report = New-SamplePluginReport -Dirs 'VFS\ProgramFilesX64\App\plugins' -ExtraCategories @()
             $r = Invoke-MsixAutoFixFromAnalysis -Report $report -LegacyPluginFix -DryRun
-            $stage = @($r.Plan | Where-Object Stage -eq 'PluginDirectory') | Select-Object -First 1
-            $stage | Should -Not -BeNullOrEmpty
-            $stage.Reason | Should -Match 'PSF FileRedirection'
+            @($r.Plan.Stage) | Should -Be @('PluginDirectory')
+            $r.Plan[0].Reason | Should -Match 'PSF FileRedirection'
         }
 
-        It '-IgnorePluginDirectories omits the stage entirely' {
+        It '-IgnorePluginDirectories plans nothing for them' {
             $report = New-SamplePluginReport -Dirs 'VFS\ProgramFilesX64\App\plugins' -ExtraCategories @()
             $r = Invoke-MsixAutoFixFromAnalysis -Report $report -IgnorePluginDirectories -DryRun
-            ($r.Plan | Where-Object Stage -eq 'PluginDirectory' | Measure-Object).Count | Should -Be 0
+            @($r.Plan).Count | Should -Be 0
+            $r = Invoke-MsixAutoFixFromAnalysis -Report $report -IgnorePluginDirectories -LegacyPluginFix -DryRun
+            @($r.Plan).Count | Should -Be 0
         }
 
-        It 'Omits the stage when there are no PluginDirectory findings' {
+        It 'Plans nothing when there are no PluginDirectory findings' {
             $report = New-SamplePluginReport -Dirs @() -ExtraCategories 'VcRuntime'
             $r = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
-            ($r.Plan | Where-Object Stage -eq 'PluginDirectory' | Measure-Object).Count | Should -Be 0
+            @($r.Plan | Where-Object Stage -in 'PluginDirectory', 'InstalledLocationVirtualization').Count | Should -Be 0
         }
 
         It 'Deduplicates plugin directories across findings' {
@@ -84,9 +80,9 @@ Describe 'Plugin / extension-point detection + autofix' -Tag 'Plugins' {
                 'VFS\ProgramFilesX64\App\plugins',`
                 'VFS\ProgramFilesX64\App\themes' -ExtraCategories @()
             $r = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
-            $stage = @($r.Plan | Where-Object Stage -eq 'PluginDirectory') | Select-Object -First 1
-            $stage | Should -Not -BeNullOrEmpty
-            $stage.Reason | Should -Match '2 .*extension folder\(s\)'
+            $r.Plan[0].Reason | Should -Match '\b2 extension folder\(s\)'
+            $r = Invoke-MsixAutoFixFromAnalysis -Report $report -LegacyPluginFix -DryRun
+            $r.Plan[0].Reason | Should -Match '\b2 extension folder\(s\)'
         }
     }
 

@@ -23,6 +23,16 @@ Describe 'PSF builders' -Tag 'Builders' {
             $r.config.redirectedPaths.knownFolderRelative | Should -Not -BeNullOrEmpty
             $r.config.redirectedPaths.PSObject.Properties.Name | Should -Not -Contain 'packageRelative'
         }
+        It 'Takes an empty -Base for the package, and leaves out the rest of the disk' {
+            $rule = (New-MsixPsfFileRedirectionConfig -Base '' -Patterns '.*\.log|.*\.ini').config.redirectedPaths.packageRelative[0]
+            # PSF compares the whole path in the package, and C:\Data is VFS\AppVPackageDrive\Data there.
+            $hit = { param($Path) [regex]::IsMatch($Path, "^(?:$($rule.patterns))$") }
+            foreach ($path in 'app.log', 'logs\app.log', 'VFS.ini') { & $hit $path | Should -BeTrue -Because $path }
+            foreach ($path in 'VFS\AppVPackageDrive\Data\x.log', 'VFS\Personal\x.ini', 'app.exe') { & $hit $path | Should -BeFalse -Because $path }
+
+            $r = New-MsixPsfFileRedirectionConfig -Base '' -Patterns '.*'
+            $r.config.redirectedPaths.packageRelative[0].base | Should -BeExactly ''
+        }
         It 'Wraps single Patterns into an array' {
             $r = New-MsixPsfFileRedirectionConfig -Base 'x' -Patterns 'one'
             # Bypass pipeline unwrapping with comma operator

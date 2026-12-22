@@ -10,9 +10,9 @@
     $script:Findings = @(
         [pscustomobject]@{
             Severity       = 'Warning'
-            Category       = 'ManifestFix:FileSystemWriteVirtualization'
+            Category       = 'ManifestFix:InstalledLocationVirtualization'
             Symptom        = 'Writable-looking files shipped inside the VFS payload.'
-            Recommendation = "Set-MsixFileSystemWriteVirtualization -PackagePath 'app.msix'"
+            Recommendation = "Set-MsixInstalledLocationVirtualization -PackagePath 'app.msix'"
             Evidence       = 'app.log, cache.tmp'
             AppId          = 'App'
         }
@@ -54,7 +54,7 @@ Describe 'SARIF export' -Tag 'Sarif' {
         It 'Produces one rule per distinct Category in the findings' {
             $rules = $script:Sarif.runs[0].tool.driver.rules
             $rules.Count | Should -Be 3
-            $rules.id    | Should -Contain 'MSIX.ManifestFix:FileSystemWriteVirtualization'
+            $rules.id    | Should -Contain 'MSIX.ManifestFix:InstalledLocationVirtualization'
             $rules.id    | Should -Contain 'MSIX.ShellExt'
             $rules.id    | Should -Contain 'MSIX.AppExecutionAlias'
         }
@@ -67,7 +67,7 @@ Describe 'SARIF export' -Tag 'Sarif' {
         It 'Maps Severity to SARIF level correctly' {
             $results = $script:Sarif.runs[0].results
             ($results | Where-Object ruleId -eq 'MSIX.ShellExt').level                              | Should -Be 'error'
-            ($results | Where-Object ruleId -eq 'MSIX.ManifestFix:FileSystemWriteVirtualization').level | Should -Be 'warning'
+            ($results | Where-Object ruleId -eq 'MSIX.ManifestFix:InstalledLocationVirtualization').level | Should -Be 'warning'
             ($results | Where-Object ruleId -eq 'MSIX.AppExecutionAlias').level                     | Should -Be 'note'
         }
 
@@ -88,8 +88,8 @@ Describe 'SARIF export' -Tag 'Sarif' {
         }
 
         It 'Keeps the original Recommendation in result.properties' {
-            $r = $script:Sarif.runs[0].results | Where-Object ruleId -eq 'MSIX.ManifestFix:FileSystemWriteVirtualization'
-            $r.properties.recommendation | Should -Match 'Set-MsixFileSystemWriteVirtualization'
+            $r = $script:Sarif.runs[0].results | Where-Object ruleId -eq 'MSIX.ManifestFix:InstalledLocationVirtualization'
+            $r.properties.recommendation | Should -Match 'Set-MsixInstalledLocationVirtualization'
         }
 
         It 'Serialises to valid JSON via ConvertTo-Json' {

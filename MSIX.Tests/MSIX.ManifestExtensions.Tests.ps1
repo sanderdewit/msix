@@ -115,10 +115,9 @@ Describe 'ExcludedDirectory KnownFolder validation (Set-MsixFileSystemWriteVirtu
         $src | Should -Match 'Skipping ExcludedDirectory'
     }
 
-    It 'the PluginDirectory autofix routes install-dir folders via PSF, not -ExcludedDirectories' {
-        # A plugin dir under the install location (the 7-Zip Lang case) must be
-        # redirected via PSF FileRedirection; it must NOT be handed to
-        # Set-MsixFileSystemWriteVirtualization -ExcludedDirectories.
+    It 'the plugin folder autofix does not go through -ExcludedDirectories' {
+        # A plugin dir under the install location (the 7-Zip Lang case) must NOT
+        # be handed to Set-MsixFileSystemWriteVirtualization -ExcludedDirectories.
         $report = [pscustomobject]@{
             PackagePath     = 'C:\nope.msix'
             SuggestedFixups = @()
@@ -130,15 +129,13 @@ Describe 'ExcludedDirectory KnownFolder validation (Set-MsixFileSystemWriteVirtu
                 }
             )
         }
-        $r = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
-        $stage = @($r.Plan | Where-Object Stage -eq 'PluginDirectory') | Select-Object -First 1
-        $stage | Should -Not -BeNullOrEmpty
-
-        $actionSrc = $stage.Action.ToString()
-        $actionSrc | Should -Match 'New-MsixPsfFileRedirectionConfig'
-        # The plugin path must not be appended to the excluded-dirs argument.
-        $actionSrc | Should -Not -Match 'capturedPluginDirs[^\r\n]*ExcludedDirectories'
-        $actionSrc | Should -Not -Match 'ExcludedDirectories\s+\$excluded'
+        Mock -ModuleName MSIX Set-MsixFileSystemWriteVirtualization { }
+        Mock -ModuleName MSIX Set-MsixInstalledLocationVirtualization { }
+        Mock -ModuleName MSIX Add-MsixPsfV2 { }
+        $null = Invoke-MsixAutoFixFromAnalysis -Report $report -SkipSigning -Confirm:$false 6>$null
+        Should -Invoke -ModuleName MSIX Set-MsixInstalledLocationVirtualization -Times 1 -Exactly
+        Should -Invoke -ModuleName MSIX Set-MsixFileSystemWriteVirtualization -Times 0 -Exactly
+        Should -Invoke -ModuleName MSIX Add-MsixPsfV2 -Times 0 -Exactly
     }
 
     It 'the legacy plugin fix continues to use PSF FileRedirection' {

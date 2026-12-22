@@ -155,15 +155,27 @@ function Get-MsixDebugRecommendation {
                 $lines.Add("    -WorkingDirectory '$wd' ``")
                 $lines.Add("    -Pfx '$Pfx' $passArg")
             }
-            'FileRedirectionFixup' {
-                $base = if ($f.Recommendation -match "-Base '([^']+)'") { $matches[1] } else { 'VFS/ProgramFilesX64/<App>/' }
-                $lines.Add("# Manifest alternative (Win11+, no PSF overhead): Set-MsixFileSystemWriteVirtualization -PackagePath '$PackagePath' -Pfx '$Pfx' $passArg")
-                $lines.Add("Add-MsixPsfV2 -PackagePath '$PackagePath' ``")
-                $lines.Add("    -Fixups @( New-MsixPsfFileRedirectionConfig -Base '$base' -Patterns '.*\.log','.*\.tmp','.*\.cache' ) ``")
-                $lines.Add("    -Pfx '$Pfx' $passArg")
+            { $_ -in 'FileRedirectionFixup', 'ManifestFix:InstalledLocationVirtualization' } {
+                # In the package's own folder the manifest setting does it, and
+                # PSF is for older builds. Elsewhere only PSF helps.
+                $base = _MsixGetOwnFolderWrite -Finding $f
+                $mark = ''
+                if ($null -ne $base) {
+                    $lines.Add("Set-MsixInstalledLocationVirtualization -PackagePath '$PackagePath' -Pfx '$Pfx' $passArg")
+                    $lines.Add('# For Windows 10 before 2004 (build 19041), PSF instead:')
+                    $mark = '# '
+                } elseif ($f.Recommendation -match "-Base '([^']+)'") {
+                    $base = $matches[1]
+                } else {
+                    $base = 'VFS/ProgramFilesX64/<App>/'
+                }
+                $lines.Add("${mark}Add-MsixPsfV2 -PackagePath '$PackagePath' ``")
+                $lines.Add("$mark    -Fixups @( New-MsixPsfFileRedirectionConfig -Base '$(_MsixEscapeSingleQuote $base)' -Patterns '.*' ) ``")
+                $lines.Add("$mark    -Pfx '$Pfx' $passArg")
             }
             'RegLegacyFixups' {
-                $lines.Add("# Manifest alternative (Win11+, no PSF overhead): Set-MsixRegistryWriteVirtualization -PackagePath '$PackagePath' -Pfx '$Pfx' $passArg")
+                $lines.Add('# No manifest setting makes HKLM writable. This lets the app open its keys with the rights it has.')
+                $lines.Add("# If it must also write there: add New-MsixPsfRegLegacyConfig -Hive HKLM -Type Hklm2Hkcu -Patterns '*' (keys that it creates then go to HKCU, and start empty).")
                 $lines.Add("Add-MsixPsfV2 -PackagePath '$PackagePath' ``")
                 $lines.Add("    -Fixups @( New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\<Vendor>\*' ) ``")
                 $lines.Add("    -Pfx '$Pfx' $passArg")

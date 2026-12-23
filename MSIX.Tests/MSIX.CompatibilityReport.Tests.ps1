@@ -94,6 +94,20 @@ Describe 'Get-MsixCompatibilityReport suggestions' -Tag 'Integration' {
         $r.RecommendedCommands -join "`n" | Should -Match ([regex]::Escape("-Base '$($Base.Replace("'", "''"))' -Patterns"))
     }
 
+    It 'reads the log that PSF writes' {
+        # A piece of a real log: see MSIX.Trace.Tests.ps1. The name of the folder in the package shows
+        # that C:\ProgramData\TProbe.T64 is one of this app.
+        $app = (New-MsixTestFixture -OutputPath (Join-Path $script:Work 'psf-log.msix') -Files @(
+            @{ Path = 'VFS\ProgramFilesX64\TProbe.T64\shipped.txt'; Content = 'x' })).PackagePath
+        $r = Get-MsixCompatibilityReport -PackagePath $app -TraceLogPath (Join-Path $PSScriptRoot 'TraceFixup-DebugView.log') 6>$null
+        @($r.SuggestedManifestFixes).Cmdlet | Should -Be @('Set-MsixInstalledLocationVirtualization')
+        @($r.SuggestedFixups | Where-Object dll -eq 'FileRedirectionFixup.dll' | ForEach-Object { $_.config.redirectedPaths.packageRelative[0].base }) |
+            # The last one is of the program that ran at the same time. Its log does not say why the write failed.
+            Should -Be @('VFS/ProgramFilesX64/TProbe.T64/', 'VFS/Common AppData/TProbe.T64/', 'VFS/ProgramFilesX64/TMade.T64/', 'VFS/ProgramFilesX86/TProbe.T32/')
+        @($r.SuggestedFixups | Where-Object dll -eq 'RegLegacyFixups.dll').Count | Should -Be 1
+        @($r.Findings).Category | Should -Contain 'WorkingDirectory'
+    }
+
     It 'a path that is not there: only a failed write in a folder with a name from the package' {
         # The installer made C:\ProgramData\My App without files, and a package
         # cannot hold an empty folder. It does hold the folder of the program.

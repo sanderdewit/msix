@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.12'
+    ModuleVersion     = '0.75.13'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,32 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.13 (the log of PSF's own tracer)
+
+FIXED: A log of PSF's TraceFixup gave no findings, without a warning. This is the log
+that DebugView saves for a package with Add-MsixDiagnosticTrace in it. The module only
+knew a form with a call on one line, but PSF writes many lines for a call. Now
+Get-MsixCompatibilityReport -TraceLogPath, Invoke-MsixAutoFixFromAnalysis and
+Compare-MsixTrace read it. It was tested in Windows Sandbox with PSF v2026.07.01: a
+64-bit test program could write all its files in the package that AutoFix made from its
+log.
+
+A log without any call gives a warning now. Other warnings say which calls PSF could
+not write to the log, or only in part.
+
+FIXED: An app did not start after AutoFix when its package had FileRedirectionFixup,
+another fixup, the setting of Set-MsixInstalledLocationVirtualization and files for
+C:\ProgramData. Run Add-MsixPsfV2 -Fixups @() once on a package that an older version
+made.
+
+FIXED: Findings for calls that Windows itself makes in every app, such as opening keys
+of Winsock, and for files in the package that an app only looked for.
+
+ADDED: Findings for a file in a folder that is not in the package, and for one that
+the app looks for in the folder where it was started.
+
+docs/fixup-Trace.md has the steps from a trace to a fixed package.
+
 ## v0.75.12 (certificates and private keys that stayed behind)
 
 FIXED: New-MsixSelfSignedCertificate left a copy of every certificate, without its

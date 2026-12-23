@@ -27,7 +27,7 @@ Generated:
 
 ```json
 {
-  "dll": "EnvVarFixup.dll",
+  "dll": "VFS\\ProgramFilesX64\\Contoso\\EnvVarFixup.dll",
   "config": {
     "envVars": [
       { "name": "APP_MODE", "value": "packaged", "useregistry": "false" },

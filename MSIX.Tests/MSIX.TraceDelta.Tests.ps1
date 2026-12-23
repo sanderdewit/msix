@@ -78,6 +78,18 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
         }
     }
 
+    Context 'The same failed write, once without the reason' {
+        It 'is the same failure' {
+            # When two programs write at the same time, the line with the reason can be missing.
+            $base = NewLog @((FsRow 'C:\ProgramData\App\a.log'), (FsRow 'C:\ProgramData\App\b.log'))
+            $cand = NewLog @((FsRow 'C:\ProgramData\App\a.log' 'FAILURE'), (FsRow 'C:\ProgramData\App\b.log' 'PATH_NOT_FOUND'))
+
+            $diff = Compare-MsixTrace -Baseline $base -Candidate $cand 6>$null
+            $diff.Summary.PersistedRowCount  | Should -Be 1
+            $diff.Summary.IntroducedRowCount | Should -Be 1
+        }
+    }
+
     Context 'Completely disjoint traces' {
         It 'All baseline rows appear as Resolved; all candidate rows as Introduced' {
             $baseRow = FsRow 'C:\Program Files\WindowsApps\app\old.log'
@@ -119,6 +131,21 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
             # Only the filesystem row maps to FileRedirectionFixup.
             $diff.Introduced | Should -Not -BeNullOrEmpty
             $diff.Introduced | ForEach-Object { $_.Category | Should -Be 'FileRedirectionFixup' }
+        }
+    }
+
+    Context 'Logs of PSF, one line for each detail' {
+        It 'reading a file and writing it are two failures' {
+            $read, $write = foreach ($access in '80100080', '40100080') {
+                $path = Join-Path -Path $TestDrive -ChildPath "$access.log"
+                [IO.File]::WriteAllLines($path, @('NtCreateFile:', " Path=\??\C:\Program Files\App\a.txt", " Access=$access", ' Creation Disposition=1 (FILE_OPEN)', ' Result=Failure', ' Status=C0000022 (Access Denied)' |
+                    ForEach-Object { "00000001`t0.1`t42`t$_`t" }))
+                $path
+            }
+            $diff = Compare-MsixTrace -Baseline $read -Candidate $write 6>$null
+            $diff.Summary.IntroducedRowCount | Should -Be 1
+            $diff.Introduced.Category        | Should -Be 'FileRedirectionFixup'
+            (Compare-MsixTrace -Baseline $write -Candidate $write 6>$null).Summary.PersistedRowCount | Should -Be 1
         }
     }
 

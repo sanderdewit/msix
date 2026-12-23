@@ -444,7 +444,7 @@ function Start-MsixDebugSession {
         if ($Pfx)         { $psfArgs['Pfx']         = $Pfx }
         if ($PfxPassword) { $psfArgs['PfxPassword']  = $PfxPassword }
         Add-MsixPsfV2 @psfArgs
-        Write-MsixLog -Level Info -Message 'TraceFixup injected — failures will appear in DebugView via OutputDebugString.'
+        Write-MsixLog -Level Info -Message 'TraceFixup injected. Failed calls will appear in DebugView; File > Save As there makes the log for Get-MsixCompatibilityReport -TraceLogPath.'
         $LaunchDebugView = $true   # DebugView is the capture sink for TraceFixup output
     }
 

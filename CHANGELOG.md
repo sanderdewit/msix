@@ -5,6 +5,63 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.13 - 2026-12-23 — The log of PSF's own tracer
+
+A package with `Add-MsixDiagnosticTrace` in it was run in Windows Sandbox (PSF v2026.07.01), and
+DebugView saved the log the way the documentation says. The module read 8,334 lines and found no call
+in them, without a warning.
+
+### Fixed
+
+- **`Get-MsixCompatibilityReport -TraceLogPath`, `Invoke-MsixAutoFixFromAnalysis` and `Compare-MsixTrace`
+  read the log of PSF's TraceFixup now.** The module only knew a call on one line,
+  `Func: <path> -> RESULT`. PSF writes a call in many pieces, and each piece is a line in DebugView:
+  the function, the path, the access, the result. `Get-MsixTraceOutput` makes one object of them, also
+  when two programs write at the same time. PSF does not write why `CreateFile` failed, so the reason
+  comes from the function that Windows itself calls for it, `NtCreateFile`. For the registry there are
+  only such functions. A call on one line is still read.
+
+  A test program could not write 19 of its files and folders. In the package that AutoFix made from its
+  log, all 19 worked. In a 32-bit program one still failed, a copy with `CopyFile`: that is an error in PSF.
+- It reads what **File > Save As** makes, and the file that DebugView writes itself with `/l`. Letters
+  such as `é` come out right in both PowerShell versions.
+- **A log without any call gives a warning.** Other warnings say how many calls PSF could not write to the
+  log (it cannot write every letter), that it could not write why calls failed, and that the text of two
+  programs is on one line.
+- **An app did not start after AutoFix** when its package had `FileRedirectionFixup`, another fixup, the
+  manifest setting of `Set-MsixInstalledLocationVirtualization` and files for `C:\ProgramData`.
+  `config.json` only had the name of each fixup DLL, so PSF searched the package for the second one. File
+  redirection was active by then, and that made the search end in an error. `Add-MsixPsfV2` writes the
+  path of the DLL now, as the documentation of PSF says. Run `Add-MsixPsfV2 -Fixups @()` once on a package
+  that an older version made.
+- **Findings for what Windows itself tries.** Notepad++ and WinSCP work fine as packages, but with the
+  rules as they were, their log would have given 33 findings. It gives none now. These are left out, also
+  in a Process Monitor capture that `Compare-MsixTrace` reads:
+  - a file in `WindowsApps` that is not there, or that the app only reads
+  - keys in `HKLM\SOFTWARE\Microsoft` and outside `HKLM\SOFTWARE`, unless the log of PSF shows that the app
+    itself opened them. The log of the module names the keys that it left out.
+  - a file in `System32`, when the log of PSF shows that the app gave the whole path
+  - a program that does not start: that is no write
+- `Compare-MsixTrace` counts a failed read and a failed write of the same file as two failures. It did so
+  only for a Process Monitor capture.
+
+### Added
+
+- A finding for a file in a folder that is not in the package. A package cannot hold an empty folder, such
+  as one for logs, and the manifest setting does not help there. `FileRedirectionFixup` for that folder
+  does, so AutoFix adds it.
+- A `WorkingDirectory` finding for a file that the app looks for without a folder. PSF starts an app in the
+  root of its package.
+
+### Changed
+
+- `docs/fixup-Trace.md` has the steps from a trace to a fixed package, and shows what the log looks like.
+  It no longer says to press Ctrl+E in DebugView: that stops the capture.
+
+### Tests
+
+- Calls from the real logs are in `MSIX.Tests/TraceFixup-DebugView.log`.
+
 ## v0.75.12 - 2026-12-23 — Certificates and private keys that stayed behind
 
 ### Fixed

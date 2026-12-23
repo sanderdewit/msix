@@ -353,6 +353,9 @@ Invoke-MsixAutoFixFromAnalysis -Report $report `
     -OutputPath 'C:\drop\App-autofixed.msix'
 ```
 
+With `-TraceLogPath`, the report also has what the app could not do while it ran.
+`docs/fixup-Trace.md` has the steps to make that log.
+
 `-PreferManifestOverPsf` (default `$true`) skips PSF injection when a
 manifest-only fix covers the same symptom. Pass `$false` when the package must
 also work on Windows 10 before 2004: the app then writes in its own folder

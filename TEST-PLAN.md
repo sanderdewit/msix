@@ -205,6 +205,9 @@ $report = Invoke-MsixInvestigation -PackagePath 'C:\lab\App.msix' -TraceLogPath 
 Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath 'C:\lab\App-folder.msix'
 ```
 
+That log has one call, written by hand. `docs/fixup-Trace.md` has the steps to make one
+from the running app.
+
 - The report names `C:\ProgramData\App`.
 - `config.json` has a rule with the base `VFS/Common AppData/App/`.
 - The installed app can write there. Its files are in

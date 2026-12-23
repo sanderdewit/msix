@@ -83,7 +83,7 @@ Generated `config.json` snippet:
 
 ```json
 {
-  "dll": "FileRedirectionFixup.dll",
+  "dll": "VFS\\ProgramFilesX64\\Contoso\\FileRedirectionFixup.dll",
   "config": {
     "redirectedPaths": {
       "packageRelative": [
@@ -123,6 +123,11 @@ work then, so test the app again.
 
 ## Notes
 
+- `dll` is where the file is in the package, without the `32` or `64` in its name.
+  Module versions before 0.75.13 wrote only a name, and then PSF searches the package.
+  An app did not start when that search failed: with this fixup, another one after it,
+  `Set-MsixInstalledLocationVirtualization` and files in `VFS\Common AppData`. Run
+  `Add-MsixPsfV2 -Fixups @()` once on such a package to correct it.
 - Redirected files are in
   `%LocalAppData%\Packages\<PFN>\LocalCache\Local\Microsoft\WritablePackageRoot\…`
   — readable from outside the container, useful when admins want to retrieve

@@ -49,7 +49,7 @@ Generated:
 
 ```json
 {
-  "dll": "RegLegacyFixups.dll",
+  "dll": "VFS\\ProgramFilesX64\\Contoso\\RegLegacyFixups.dll",
   "config": [
     {
       "remediation": [

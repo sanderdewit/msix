@@ -56,7 +56,7 @@ function _MsixLoadTraceFailureRows {
             }
         }
     } else {
-        # TraceFixup text log (.log / .txt). Its lines name no process, so
+        # TraceFixup text log (.log / .txt). It has process ids but no names, so
         # there is nothing to filter: dropping rows here would hide failures.
         if ($ProcessName) {
             Write-MsixLog -Level Warning -Message "TraceDelta: '$Path' holds no process names, so -ProcessName '$($ProcessName -join ', ')' is not applied to it."
@@ -68,12 +68,14 @@ function _MsixLoadTraceFailureRows {
 
 # ---------------------------------------------------------------------------
 # Private: stable match key for a normalised trace row.
-# Captures (Operation, Path, Result), and whether a CreateFile only reads.
+# Captures (Operation, Path, Result), and whether the call only reads.
 # ---------------------------------------------------------------------------
 function _MsixTraceRowKey([psobject]$Row) {
-    # In a ProcMon capture, reading and writing a file are both a CreateFile.
-    $reads = $Row.Function -eq 'CreateFile' -and (_MsixTestReadCall -Call "CreateFile $($Row.Detail)")
-    '{0}|{1}|{2}|{3}' -f $Row.Function, $Row.Path, $Row.Result, $reads
+    # Reading and writing a file are both a CreateFile.
+    $reads = _MsixTestReadCall -Call "$($Row.Function) $($Row.Detail)"
+    # The log of PSF does not always have the reason: see ConvertFrom-MsixTraceToFinding.
+    $result = if ($Row.Result -eq 'FAILURE' -and -not $reads) { 'ACCESS_DENIED' } else { $Row.Result }
+    '{0}|{1}|{2}|{3}' -f $Row.Function, $Row.Path, $result, $reads
 }
 
 
@@ -192,7 +194,7 @@ function Compare-MsixTrace {
         rows that share all three are treated as the same failure regardless of
         which PID/TID emitted them. Upper and lower case make no difference.
 
-        In a ProcMon capture, reading a file and writing it are two failures.
+        Reading a file and writing it are two failures.
 
         Findings are produced by ConvertFrom-MsixTraceToFinding so the output
         shape is identical to what Get-MsixStaticAnalysis emits — making the
@@ -306,7 +308,7 @@ function Compare-MsixTrace {
 
     if ($summary.IntroducedRowCount -gt $summary.IntroducedCount) {
         $uncat = $summary.IntroducedRowCount - $summary.IntroducedCount
-        Write-MsixLog -Level Warning -Message ("TraceDelta: {0} introduced row(s) did not map to any known fixup category and are NOT reflected in IntroducedCount. Inspect the raw trace for them. What does map: failures in System32 and WindowsApps, failed LoadLibrary calls, and denied writes in Program Files, ProgramData and HKLM." -f $uncat)
+        Write-MsixLog -Level Warning -Message ("TraceDelta: {0} introduced row(s) did not map to any known fixup category and are NOT reflected in IntroducedCount. Inspect the raw trace for them. What does map: files looked for in System32, failed LoadLibrary calls, and denied writes in WindowsApps, Program Files, ProgramData and HKLM\SOFTWARE." -f $uncat)
     }
 
     Write-MsixLog -Level Info -Message ("TraceDelta: resolved={0}  persisted={1}  introduced={2}  improvement={3}%%" `

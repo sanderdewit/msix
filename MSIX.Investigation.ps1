@@ -57,12 +57,12 @@ $script:AppFolderRoots = [ordered]@{
 }
 
 function _MsixTestReadCall {
-    # Whether a call only reads: from the function in a trace, or the operation and
+    # Whether a call does not write: from the function in a trace, or the operation and
     # the details of a Process Monitor row. That one shows read access as well for a
     # folder that the app makes, but "Disposition: Open" only for what exists.
     [OutputType([bool])]
     param([string]$Call)
-    return $Call -match '^(Find|Get|Load|LZOpen|Query|Read|SetCurrentDirectory)' -or
+    return $Call -match '^(AddDll|CreateProcess|Find|Get|Load|LZOpen|Query|Read|RemoveDll|SetCurrentDirectory|SetDll)' -or
         ($Call -match 'Disposition: Open\b' -and $Call -notmatch 'Desired Access: [^:]*(Write|Append|Delete|All Access)')
 }
 
@@ -80,8 +80,9 @@ function _MsixGetOutsideWrite {
     but it is not on the PC, so for Windows the path of a new file does not exist.
     An app that looks for a program that is not installed gets "path not found" as
     well. So that only counts in a folder of the app: a name in -AppName starts
-    with the name of the folder. With -AnyProgram, for a row that can be of another
-    program, "access denied" only counts there too. -Skipped gets the other folders.
+    with the name of the folder. The same goes for FAILURE, when the log of PSF does
+    not say why. With -AnyProgram, for a row that can be of another program, "access
+    denied" only counts there too. -Skipped gets the other folders.
     #>
     [OutputType([pscustomobject], [bool])]
     param(
@@ -94,7 +95,7 @@ function _MsixGetOutsideWrite {
     )
 
     $denied = $Result -match 'ACCESS[ _]?DENIED'
-    if (-not $denied -and $Result -notmatch 'PATH[ _]NOT[ _]FOUND') { return }
+    if (-not $denied -and $Result -notmatch 'PATH[ _]NOT[ _]FOUND|^FAILURE$') { return }
 
     # As Windows reads the path: 'C:/ProgramData\\App' and 'C:\ProgramData\x\..\App'
     # are the same folder. .NET Framework refuses some paths, such as very long ones.
@@ -150,7 +151,7 @@ function _MsixGetOwnFolderWrite {
         return _MsixGetNamedBase -Recommendation $Finding.Recommendation
     }
     if ($Finding.Category -eq 'FileRedirectionFixup' -and
-        $Finding.Symptom -match "\\WindowsApps\\[^\\]+\\((?:.+\\)?)[^\\]+' returned .*ACCESS[ _]?DENIED") {
+        $Finding.Symptom -match "\\WindowsApps\\[^\\]+\\((?:.+\\)?)[^\\]+' returned (?:.*ACCESS[ _]?DENIED|FAILURE$)") {
         return $matches[1].Replace('\', '/')
     }
 }
@@ -173,8 +174,10 @@ function Add-MsixDiagnosticTrace {
 
     .DESCRIPTION
         Equivalent to manually adding the TraceFixup snippet from the PSF docs.
-        The package is repacked and re-signed; install it, run the app, and view
-        output in DebugView (https://learn.microsoft.com/sysinternals/downloads/debugview).
+        The package is repacked and re-signed; install it, start DebugView
+        (https://learn.microsoft.com/sysinternals/downloads/debugview) and then the
+        app. File > Save As in DebugView makes the log for
+        Get-MsixCompatibilityReport -TraceLogPath. See docs/fixup-Trace.md.
 
     .PARAMETER PackagePath
         Path to the .msix to instrument.
@@ -657,7 +660,8 @@ function Get-MsixCompatibilityReport {
         Optional procmon log captured with Invoke-MsixProcMonCapture.
 
     .PARAMETER TraceLogPath
-        Optional trace log. See Get-MsixTraceFailure.
+        Optional log of PSF's TraceFixup, saved by DebugView. Add-MsixDiagnosticTrace
+        puts TraceFixup in the package, and docs/fixup-Trace.md has the other steps.
 
     .PARAMETER ProcessName
         Optional procmon process-name filter.

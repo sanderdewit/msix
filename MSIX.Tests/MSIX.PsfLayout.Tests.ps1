@@ -20,7 +20,30 @@ Describe 'Add-MsixPsfV2 on packages with several applications' -Tag 'Integration
         $r.ConfigPath | Should -Be 'App\config.json'
         @($r.Config.applications | ForEach-Object { "$($_.id)=$($_.executable)" }) | Should -Be 'A=App/a.exe', 'B=App/b.exe'
         @($r.Config.processes | ForEach-Object { "$($_.executable):$($_.fixups[0].dll)" }) |
-            Should -Be 'a:FileRedirectionFixup.dll', 'b:FileRedirectionFixup.dll'
+            Should -Be 'a:App\FileRedirectionFixup.dll', 'b:App\FileRedirectionFixup.dll'
+    }
+
+    It 'writes the path of every fixup DLL in the package, also of one that was there already' {
+        # With only a name PSF searches the package, while FileRedirectionFixup is active already.
+        # With the manifest setting for writes in the app's own folder and files in VFS\Common AppData,
+        # the app then did not start.
+        $folder = 'VFS\ProgramFilesX64\My App'
+        $p = New-TestPackage -Name 'dllpath' -App @{ Id = 'A'; Exe = "$folder\PsfLauncher64.exe" } -File @(
+            @{ Path = "$folder\a.exe"; Bytes = (New-TestExe) }
+            @{ Path = "$folder\config.json"; Content = '{"applications":[{"id":"A","executable":"VFS/ProgramFilesX64/My App/a.exe"}],"processes":[{"executable":"a","fixups":[{"dll":"TraceFixup.dll"},{"dll":"ContosoFixup.dll"}]}]}' })
+        Add-TestPsf -Path $p -Fixups (& $script:Redirect), (New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\*') 6>$null
+        $r = Read-TestPackage -Path $p
+        # The module does not have the DLL of Contoso, so it does not know where that one is.
+        $r.Config.processes[0].fixups.dll | Should -Be "$folder\TraceFixup.dll", 'ContosoFixup.dll', "$folder\FileRedirectionFixup.dll", "$folder\RegLegacyFixups.dll"
+        foreach ($name in 'TraceFixup', 'FileRedirectionFixup', 'RegLegacyFixups') { $r.Files | Should -Contain "$folder\${name}64.dll" }
+    }
+
+    It 'corrects a package that has only the names, without a new fixup' {
+        $p = New-TestPackage -Name 'dllname' -App @{ Id = 'A'; Exe = 'App\PsfLauncher64.exe' } -File @(
+            @{ Path = 'App\a.exe'; Bytes = (New-TestExe) }
+            @{ Path = 'App\config.json'; Content = '{"applications":[{"id":"A","executable":"App/a.exe"}],"processes":[{"executable":"a","fixups":[{"dll":"FileRedirectionFixup.dll"},{"dll":"RegLegacyFixups.dll"}]}]}' })
+        Add-TestPsf -Path $p -Fixups @()
+        (Read-TestPackage -Path $p).Config.processes[0].fixups.dll | Should -Be 'App\FileRedirectionFixup.dll', 'App\RegLegacyFixups.dll'
     }
 
     It 'puts the PSF files in the package root when the programs are in different folders' {
@@ -36,7 +59,7 @@ Describe 'Add-MsixPsfV2 on packages with several applications' -Tag 'Integration
 
     It 'moves an existing config to the root when it wraps a program in another folder' {
         # What older module versions left: only the first Application has PSF.
-        $config = '{"applications":[{"id":"A","executable":"One/a.exe","arguments":"/keep"}],"processes":[{"executable":"a","fixups":[{"dll":"TraceFixup.dll","config":{"traceMethod":"eventlog"}}]}]}'
+        $config = '{"applications":[{"id":"A","executable":"One/a.exe","arguments":"/keep"}],"processes":[{"executable":"a","fixups":[{"dll":"One\\TraceFixup.dll","config":{"traceMethod":"eventlog"}}]}]}'
         $p = New-TestPackage -Name 'extend' -App @{ Id = 'A'; Exe = 'One\PsfLauncher64.exe' }, @{ Id = 'B'; Exe = 'Two\b.exe' } -File @(
             @{ Path = 'One\a.exe'; Bytes = (New-TestExe) }, @{ Path = 'One\config.json'; Content = $config }, @{ Path = 'One\PsfRuntime64.dll'; Content = 'old' })
         Add-TestPsf -Path $p -Fixups (& $script:Redirect)
@@ -129,7 +152,7 @@ Describe 'Add-MsixPsfV2 with a fixup for another program of the app' -Tag 'Integ
         $r.Files | Should -Contain 'PsfRunDll32.exe'
         $r.Config.processes.executable        | Should -Be 'a', 'helper'
         @($r.Config.processes[0].fixups).Count | Should -Be 0
-        $r.Config.processes[1].fixups.dll      | Should -Be 'FileRedirectionFixup.dll'
+        $r.Config.processes[1].fixups.dll      | Should -Be 'App\FileRedirectionFixup.dll'
     }
 
     It 'lets a rule for C:\Program Files work in such a helper' {
@@ -170,8 +193,7 @@ Describe 'Add-MsixPsfV2 config.json that PSF can use' -Tag 'Integration' {
     }
 
     It 'replaces the fixup file without 32 or 64 that older versions wrote' {
-        # PSF looks for X.dll in the package root only; in other folders it
-        # looks for X64.dll. The old copy was therefore never loaded.
+        # PSF takes a file with exactly the name in config.json first.
         $p = New-TestPackage -Name 'oldname' -App @{ Id = 'A'; Exe = 'App\PsfLauncher64.exe' } -File @(
             @{ Path = 'App\a.exe'; Bytes = (New-TestExe) }, @{ Path = 'App\FileRedirectionFixup.dll'; Content = 'old' },
             @{ Path = 'App\config.json'; Content = '{"applications":[{"id":"A","executable":"App/a.exe"}],"processes":[{"executable":"a","fixups":[{"dll":"FileRedirectionFixup.dll"}]}]}' })

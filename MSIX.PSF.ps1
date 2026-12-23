@@ -480,12 +480,13 @@ function New-MsixPsfTraceConfig {
         equivalent) to capture the trace stream while reproducing an issue.
 
     .PARAMETER FilesystemLevel
-        How much filesystem activity to log: allFailures,
-        unexpectedFailures (default), or ignore.
+        Which failed filesystem calls to log: allFailures, unexpectedFailures
+        (default), or ignore. unexpectedFailures leaves out files and folders that
+        are not there. Get-MsixCompatibilityReport needs those too.
 
     .PARAMETER RegistryLevel
-        How much registry activity to log: allFailures, unexpectedFailures,
-        or ignore (default).
+        Which failed registry calls to log: allFailures, unexpectedFailures (not
+        for keys and values that are not there), or ignore (default).
 
     .OUTPUTS
         [hashtable] suitable for Add-MsixPsfV2 -Fixups.
@@ -1310,9 +1311,6 @@ function Add-MsixPsfV2 {
                     -Folder $programFolder, (_MsixGetPsfProgramFolder -Executable $app.Executable -Default $layout.Folder)
             }
         }
-        $configPath = [IO.Path]::Combine($workspace, $layout.Folder, 'config.json')
-        $configJson = $config | ConvertTo-Json -Depth 15
-        _MsixAssertPsfConfig -Json $configJson
 
         # The launcher runs every script through this wrapper. PSF's own does not
         # stop the app when a script fails; that needs the module's, written below.
@@ -1325,25 +1323,39 @@ function Add-MsixPsfV2 {
         }
 
         # --- Fixup DLLs, for every bitness the programs need ---
-        # They keep the 32/64 in their name. config.json says 'X.dll', and PSF
-        # looks for that name at the package root only; the name it looks for in
-        # every folder is X32.dll or X64.dll.
+        # They keep the 32/64 in their name; config.json has the path without it,
+        # as PSF puts it in itself. With only a name PSF looks in every folder of
+        # the package, also when FileRedirectionFixup is active already. For that
+        # search, VFS\Common AppData also holds what is in C:\ProgramData. With the
+        # manifest setting of Set-MsixInstalledLocationVirtualization it ends in an
+        # error there, and the app does not start (measured with v2026.07.01).
         $oldFiles = [System.Collections.Generic.List[string]]::new()
-        $fixupBases = @($config['processes'] | ForEach-Object { $_['fixups'] } | Where-Object { $_ } |
-            ForEach-Object { _MsixGetPsfFixupBaseName -Dll $_['dll'] } | Sort-Object -Unique)
+        $allFixups  = @($config['processes'] | ForEach-Object { $_['fixups'] } | Where-Object { $_ })
+        $fixupBases = @($allFixups | ForEach-Object { _MsixGetPsfFixupBaseName -Dll $_['dll'] } | Sort-Object -Unique)
         foreach ($base in $fixupBases) {
+            $found = $false
             foreach ($bits in $programBits) {
                 if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll") -PathType Leaf) {
                     $psfFiles["$psfPrefix$base$bits.dll"] = "$base$bits.dll"
-                    # Module versions before 0.75.7 dropped the 32/64. At the package root PSF would still load that copy first.
+                    # Module versions before 0.75.7 dropped the 32/64. PSF would still load that copy first.
                     $oldFiles.Add("$psfPrefix$base.dll")
                 } elseif (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base.dll") -PathType Leaf) {
                     $psfFiles["$psfPrefix$base.dll"] = "$base.dll"
                 } else {
                     Write-MsixLog -Level Warning -Message "Fixup DLL not found: $(Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll")"
+                    continue
                 }
+                $found = $true
+            }
+            if (-not $found) { continue }
+            foreach ($fixup in $allFixups) {
+                if ((_MsixGetPsfFixupBaseName -Dll $fixup['dll']) -eq $base) { $fixup['dll'] = "$psfPrefix$base.dll" }
             }
         }
+
+        $configPath = [IO.Path]::Combine($workspace, $layout.Folder, 'config.json')
+        $configJson = $config | ConvertTo-Json -Depth 15
+        _MsixAssertPsfConfig -Json $configJson
 
         if ($psfPrefix) {
             # Module versions before 0.75.10 put these next to the program.

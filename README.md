@@ -269,7 +269,8 @@ Four backends, all accepting `[SecureString]` for any secret:
 ```powershell
 $pw = Read-Host -AsSecureString
 
-# Local signtool + PFX (emits Write-Warning about cmdline exposure)
+# Local signtool + PFX (emits Write-Warning about cmdline exposure, and about
+# the copy of the private key that signtool can leave in your user profile)
 Invoke-MsixSigning -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 
 # Safe local PFX (SignerSignEx): the password loads the cert in-process and

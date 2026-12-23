@@ -461,9 +461,8 @@ Invoke-MsixSigning -PackagePath 'C:\drop\App.msix' -Pfx $cert.PfxPath -PfxPasswo
 Start-MsixSandbox -DropFolder 'C:\drop' -PackageName 'App.msix' -CertPath $cert.CertPath
 ```
 
-`Start-MsixSandbox -AutoSign` does all three. The private key does not stay in your
-certificate store, unless you add `-KeepInStore`. A copy of the certificate without
-it does, in `Cert:\CurrentUser\CA`.
+`Start-MsixSandbox -AutoSign` does all three. Nothing of the certificate stays in your
+certificate stores, unless you add `-KeepInStore`.
 
 ---
 

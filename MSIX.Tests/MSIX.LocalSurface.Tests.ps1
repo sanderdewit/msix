@@ -139,8 +139,7 @@ Describe 'Self-signing a package end to end' -Tag 'LocalSurface', 'Integration' 
         $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'selfsign.msix')
         { Invoke-MsixSelfSign -PackagePath $fx.PackagePath -ErrorAction Stop | Out-Null } | Should -Not -Throw
         $signature = Test-MsixSignature -PackagePath $fx.PackagePath
-        # Every run left its certificate, with the private key, in the store.
-        if ($signature.Thumbprint) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($signature.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
         $signature.Status | Should -Not -Be 'NotSigned'
+        foreach ($store in 'My', 'CA') { "Cert:\CurrentUser\$store\$($signature.Thumbprint)" | Should -Not -Exist }
     }
 }

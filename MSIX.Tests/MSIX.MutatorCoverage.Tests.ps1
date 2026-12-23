@@ -160,14 +160,17 @@ Describe 'Manifest mutators from the coverage allowlist (real package)' -Tag 'In
         It 're-signs the package with a generated cert and aligns the publisher' {
             $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'signer-base.msix')
             $cert = New-MsixSelfSignedCertificate -PackagePath $fx.PackagePath
+            # signtool /f leaves the private key in the user's profile, with the name that it has in the .pfx file.
+            $pfx = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert.PfxPath, $cert.PfxPassword)
+            $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($pfx).Key.KeyName
+            $pfx.Dispose()
             try {
-                # Every call left a certificate with its private key in the user's store.
-                "Cert:\CurrentUser\My\$($cert.Thumbprint)" | Should -Not -Exist
                 { Update-MsixSigner -PackagePath $fx.PackagePath -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword } |
                     Should -Not -Throw
                 (Get-AuthenticodeSignature -LiteralPath $fx.PackagePath).SignerCertificate |
                     Should -Not -BeNullOrEmpty
             } finally {
+                if ([System.Security.Cryptography.CngKey]::Exists($key)) { [System.Security.Cryptography.CngKey]::Open($key).Delete() }
                 $certDir = Split-Path -Path $cert.PfxPath -Parent
                 if (Test-Path -LiteralPath $certDir) { Remove-Item -LiteralPath $certDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
@@ -175,16 +178,34 @@ Describe 'Manifest mutators from the coverage allowlist (real package)' -Tag 'In
     }
 }
 
-Describe 'New-MsixSelfSignedCertificate -KeepInStore' -Tag 'Signing' {
+Describe 'New-MsixSelfSignedCertificate and the user''s certificate stores' -Tag 'Signing', 'Integration' {
 
-    It 'leaves the certificate and its private key in the user''s store' {
-        $manifest = Join-Path $TestDrive 'AppxManifest.xml'
-        Set-Content -LiteralPath $manifest -Value '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="Keep" Publisher="CN=Msix Keep Test" Version="1.0.0.0" /></Package>'
-        $cert = New-MsixSelfSignedCertificate -PackagePath $manifest -OutputFolder (Join-Path $TestDrive 'cert') -KeepInStore
-        $path = "Cert:\CurrentUser\My\$($cert.Thumbprint)"
-        try {
-            (Get-Item -LiteralPath $path).HasPrivateKey | Should -BeTrue
-        } finally { Remove-Item -Path $path -DeleteKey -ErrorAction SilentlyContinue }
+    BeforeAll {
+        $script:Manifest = Join-Path $TestDrive 'AppxManifest.xml'
+        Set-Content -LiteralPath $script:Manifest -Value '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="Keep" Publisher="CN=Msix Keep Test" Version="1.0.0.0" /></Package>'
+    }
+    AfterEach { if ($script:Made) { Remove-MsixTestCertificate $script:Made.Thumbprint } }
+
+    It 'leaves nothing there' {
+        # Every call left the certificate with its private key in My, and a copy without it in CA.
+        $script:Made = New-MsixSelfSignedCertificate -PackagePath $script:Manifest -OutputFolder (Join-Path $TestDrive 'cert')
+        $script:Made.PfxPath | Should -Exist
+        "Cert:\CurrentUser\My\$($script:Made.Thumbprint)" | Should -Not -Exist
+        "Cert:\CurrentUser\CA\$($script:Made.Thumbprint)" | Should -Not -Exist
+    }
+
+    It '-KeepInStore leaves the certificate with its private key, without the copy' {
+        $script:Made = New-MsixSelfSignedCertificate -PackagePath $script:Manifest -OutputFolder (Join-Path $TestDrive 'kept') -KeepInStore
+        (Get-Item -LiteralPath "Cert:\CurrentUser\My\$($script:Made.Thumbprint)").HasPrivateKey | Should -BeTrue
+        "Cert:\CurrentUser\CA\$($script:Made.Thumbprint)" | Should -Not -Exist
+    }
+
+    It 'Invoke-MsixSelfSign does not sign with signtool /f, which leaves the private key' {
+        Mock -ModuleName MSIX Test-MsixSignature { [pscustomobject]@{ NeedsSelfSign = $true; Status = 'NotSigned' } }
+        Mock -ModuleName MSIX Invoke-MsixSigning { }
+        $script:Made = Invoke-MsixSelfSign -PackagePath $script:Manifest
+        Remove-Item -LiteralPath (Split-Path -Path $script:Made.PfxPath) -Recurse -Force
+        Should -Invoke -ModuleName MSIX Invoke-MsixSigning -Times 1 -Exactly -ParameterFilter { $Signer -eq 'SignerSignEx' }
     }
 }
 
@@ -338,7 +359,7 @@ Describe 'Configuration setters from the coverage allowlist' -Tag 'MutatorCovera
                 (Get-AuthenticodeSignature -LiteralPath $script).SignerCertificate.Subject |
                     Should -Be 'CN=MSIX Coverage Test'
             } finally {
-                if ($cert) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+                if ($cert) { Remove-MsixTestCertificate $cert.Thumbprint }
                 if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }

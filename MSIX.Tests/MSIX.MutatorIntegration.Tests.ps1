@@ -13,7 +13,7 @@ Describe 'Manifest changes on <What>' -Tag 'Integration' -ForEach @(
        # The schema wants device capabilities after all others.
        Ignorable = 'IgnorableNamespaces="uap rescap"'; Capabilities = '<Capabilities><rescap:Capability Name="runFullTrust" /><DeviceCapability Name="microphone" /></Capabilities>' }
     @{ What = 'a package without a Capabilities element'     # only possible without full trust
-       Ignorable = 'IgnorableNamespaces="uap rescap"'; Capabilities = ''; EntryPoint = 'Other.App' }
+       Ignorable = 'IgnorableNamespaces="uap rescap"'; Capabilities = ''; EntryPoint = 'Windows.PartialTrustApplication' }
     @{ What = 'a package without IgnorableNamespaces'
        Ignorable = ''; Capabilities = '<Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>' }
 ) {

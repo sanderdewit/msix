@@ -57,7 +57,7 @@ Describe 'Remove-MsixPsf (issue #103, real package)' -Tag 'Integration' {
         } $back
         ($names | Where-Object { $_ -match 'PsfLauncher|PsfRuntime|config\.json|Fixup' }) | Should -BeNullOrEmpty
 
-        # And Add-MsixAppIsolation now accepts it (the PSF blocker is gone).
+        # And Add-MsixAppIsolation accepts it.
         $iso = Join-Path $script:Dir 'stripped-iso.msix'
         { Add-MsixAppIsolation -PackagePath $back -OutputPath $iso -SkipSigning } | Should -Not -Throw
         (Test-MsixIsolation -PackagePath $iso).WouldIsolate | Should -BeTrue
@@ -143,6 +143,8 @@ Describe 'Test-MsixIsolation (issue #105)' -Tag 'Integration' {
         $r.Isolated | Should -BeFalse
         $r.IntegrityLevel | Should -BeIn @('Medium', 'High')
         $r.AppContainerSid | Should -BeNullOrEmpty
+        $r.IsAppSilo | Should -BeFalse
+        $r.Mode | Should -Be 'None'
     }
 }
 
@@ -155,28 +157,37 @@ Describe 'Get-MsixIsolationAdvice (issue #106)' -Tag 'IsolationAdvice' {
             [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile';   Path = 'C:\Users\u\Documents\other.docx';  Result = 'ACCESS DENIED' }
             [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'TCP Connect';  Path = 'host:443';                          Result = 'ACCESS DENIED' }
             [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'RegSetValue';  Path = 'HKLM\SOFTWARE\Vendor\Key';          Result = 'ACCESS DENIED' }
-            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile';   Path = 'C:\ProgramData\VendorId\cfg.json';  Result = 'ACCESS DENIED' }
+            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile';   Path = 'C:\ProgramData\Vendor\cfg.json';    Result = 'ACCESS DENIED' }
+            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile';   Path = 'C:\ProgramData\Vendor_8wekyb3d8bbwe\cfg.json'; Result = 'ACCESS DENIED' }
+            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'QueryDirectory'; Path = 'C:\';                           Result = 'ACCESS DENIED' }
+            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'QueryDirectory'; Path = 'C:\Users';                      Result = 'ACCESS DENIED' }
+            [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'RegOpenKey';   Path = 'HKCU\Software\Vendor';             Result = 'ACCESS DENIED' }
             [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile';   Path = 'C:\Windows\ok.txt';                 Result = 'SUCCESS' }
         )
     }
 
-    It 'maps user-profile denials to the AppSilo prompt broker' {
+    It 'maps denied files to the AppSilo prompt broker' {
         $advice = $script:Rows | Get-MsixIsolationAdvice -Mode AppSilo
         $profileAdvice = $advice | Where-Object SuggestedCapability -eq 'isolatedWin32-promptForAccess'
         $profileAdvice | Should -Not -BeNullOrEmpty
-        $profileAdvice.Hits | Should -Be 2
+        $profileAdvice.Hits | Should -Be 3
         $profileAdvice.ExamplePaths | Should -Contain 'C:\Users\u\Documents\report.docx'
     }
 
-    It 'maps network denials to the mode-appropriate capability' {
-        ($script:Rows | Get-MsixIsolationAdvice -Mode AppSilo    | Where-Object { $_.SuggestedCapability -eq 'isolatedWin32-internetClient' }) | Should -Not -BeNullOrEmpty
-        ($script:Rows | Get-MsixIsolationAdvice -Mode AppContainer | Where-Object { $_.SuggestedCapability -eq 'internetClient' }) | Should -Not -BeNullOrEmpty
+    It 'suggests only capabilities that exist and work in the mode (<Mode>)' -ForEach @(
+        @{ Mode = 'AppSilo';      Expected = 'internetClient', 'isolatedWin32-accessToPublisherDirectory', 'isolatedWin32-profilesRootMinimal', 'isolatedWin32-promptForAccess', 'isolatedWin32-volumeRootMinimal' }
+        @{ Mode = 'AppContainer'; Expected = 'internetClient' }
+    ) {
+        $known = @(Get-MsixIsolationCapability | Where-Object { $_.Mode -contains $Mode }).Name
+        $names = @(($script:Rows | Get-MsixIsolationAdvice -Mode $Mode).SuggestedCapability | Where-Object { $_ -notlike '(*' } | Sort-Object)
+        $names | Should -Be $Expected
+        $names | Where-Object { $_ -notin $known } | Should -BeNullOrEmpty
     }
 
-    It 'flags HKLM writes as unisolatable (no capability) and ProgramData as publisher-directory' {
+    It 'says that no capability opens HKLM and HKCU' {
         $advice = $script:Rows | Get-MsixIsolationAdvice
         ($advice | Where-Object { $_.SuggestedCapability -like '*HKLM*' }).Rationale | Should -Match 'code change'
-        ($advice | Where-Object { $_.SuggestedCapability -eq 'isolatedWin32-accessToPublisherDirectory' }) | Should -Not -BeNullOrEmpty
+        ($advice | Where-Object { $_.SuggestedCapability -like '*HKCU*' }).Rationale | Should -Match 'code change'
     }
 
     It 'ignores SUCCESS rows and reports nothing when no denials exist' {

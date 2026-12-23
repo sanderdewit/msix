@@ -1892,10 +1892,9 @@ function Remove-MsixPsf {
         PSF payload files (PsfLauncher*, PsfRuntime*, PsfRunDll*, fixup DLLs,
         config.json and script wrappers). Repacks and re-signs.
 
-        The primary use case is preparing a package for AppContainer isolation:
-        PSF and isolation are mutually exclusive (PSF injects fixup DLLs into
-        the target process, which AppContainer blocks), so Add-MsixAppIsolation
-        refuses PSF-launched packages until this cmdlet has run.
+        For a package that no longer needs PSF, for instance because a manifest
+        setting does the same. App isolation (Add-MsixAppIsolation) does not need
+        it: PSF also works in an AppContainer, except for file redirection.
 
         WARNING: every behaviour PSF provided disappears with it — file
         redirection, environment variables, start/end scripts, argument and
@@ -1923,9 +1922,9 @@ function Remove-MsixPsf {
         If signing fails, preserve the unsigned scratch package here.
 
     .EXAMPLE
-        # Strip PSF, then isolate (the order matters)
+        # Strip PSF, then add the manifest setting that replaces it
         Remove-MsixPsf -PackagePath app.msix -SkipSigning
-        Add-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
+        Set-MsixInstalledLocationVirtualization -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 
     .OUTPUTS
         [pscustomobject] with ExecutablesRestored, FilesRemoved, Output — or

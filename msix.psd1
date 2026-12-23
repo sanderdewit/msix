@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.10'
+    ModuleVersion     = '0.75.11'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,26 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.11 (app isolation, measured on running apps)
+
+FIXED: app isolation, measured on running apps in Windows Sandbox.
+- Add-MsixAppIsolation -Mode AppSilo gave an app that did not start. Windows
+  reads the silo settings from MaxVersionTested 10.0.26226.0 on, which is set for
+  you now. Isolate the packages that older versions made this way again.
+- In a silo the app keeps its COM server, context menu and toast activation, with
+  MakeAppx from Windows SDK 10.0.26100 or later. It can start that server itself.
+  PSF works in both modes, but for its file redirection.
+- MakeAppx refused many isolated packages: with a startup task, service, firewall
+  rule, share target and more, or with -AppId. runFullTrust stays when something
+  needs it, and the log says what.
+- An alias or startup task of the app now starts it isolated too.
+- AutoFix with -AddAppIsolation no longer takes PSF out. It adds the PSF fixups
+  that work in an isolated app, and in AppSilo mode also COM servers and menus.
+- Remove-MsixAppIsolation changes only the apps that are isolated, and has
+  -MinVersion to undo what -Mode AppSilo raised.
+- Test-MsixIsolation says what the process will get. Get-MsixIsolationCapability
+  and Get-MsixIsolationAdvice name only capabilities that exist and help.
+
 ## v0.75.10 (start scripts that can stop an app, and other smaller fixes)
 
 FIXED: Package Support Framework.

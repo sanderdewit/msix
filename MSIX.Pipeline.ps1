@@ -35,15 +35,12 @@
             AdditionalFiles   [string[]]
 
           AppIsolation [hashtable]   Keys:
-            Mode              [string]     'AppContainer' (GA, default) or 'AppSilo' (preview)
-            Capabilities      [string[]]   AppContainer: standard package capabilities;
-                                           AppSilo: isolatedWin32-* / device capabilities
-                                           (default isolatedWin32-promptForAccess)
+            Mode              [string]     'AppContainer' (default) or 'AppSilo' (preview)
+            Capabilities      [string[]]   See Get-MsixIsolationCapability. Default: none,
+                                           or isolatedWin32-promptForAccess for AppSilo
             AppId             [string]     Restrict to one Application (default: all)
-            RemoveComServer   [bool]       Strip windows.comServer + context-menu
-                                           verbs instead of refusing to isolate
-            NOTE: applies the same model as Add-MsixAppIsolation — partial-trust
-            entry point, TrustLevel=appContainer, runFullTrust removed.
+            RemoveComServer   [bool]       Take out the COM servers and what needs them
+            NOTE: gives the same package as Add-MsixAppIsolation; see its help.
 
           Signing      [hashtable]   Keys:
             Pfx                 [string]
@@ -146,10 +143,8 @@
         }
 
         # ── App Isolation ────────────────────────────────────────────────
-        # Delegates to the same core as Add-MsixAppIsolation so the pipeline
-        # can never again emit the obsolete capability-only shape (issue #97):
-        # partial-trust entry point + TrustLevel=appContainer + runFullTrust
-        # removed, per Mode = AppContainer (GA default) / AppSilo (preview).
+        # The same core as Add-MsixAppIsolation, so that the two give the same
+        # package (issue #97).
         if ($Config.AppIsolation) {
             $isoMode = 'AppContainer'
             if ($Config.AppIsolation.Mode) { $isoMode = [string]$Config.AppIsolation.Mode }
@@ -163,7 +158,7 @@
             $isoAppId = ''
             if ($Config.AppIsolation.AppId) { $isoAppId = [string]$Config.AppIsolation.AppId }
             $isoStripCom = [bool]$Config.AppIsolation.RemoveComServer
-            _MsixApplyAppIsolation -Manifest $manifest -Mode $isoMode -Capabilities $isoCaps -AppId $isoAppId -RemoveComServer:$isoStripCom
+            _MsixApplyAppIsolation -Manifest $manifest -PackageRoot $workspace -Mode $isoMode -Capabilities $isoCaps -AppId $isoAppId -RemoveComServer:$isoStripCom
             $manifestDirty = $true
         }
 

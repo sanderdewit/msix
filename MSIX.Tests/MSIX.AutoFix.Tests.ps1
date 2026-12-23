@@ -165,18 +165,72 @@ Describe 'Invoke-MsixAutoFixFromAnalysis planner' -Tag 'AutoFix' {
         $r.Plan.Stage | Should -Not -Contain 'BundleVcRuntimes'
     }
 
-    It 'Plans isolation prep explicitly and skips PSF injection' {
-        $stub = [pscustomobject]@{
-            PackagePath = 'C:\nope.msix'
-            Findings    = @(
-                [pscustomobject]@{ Category = 'IsolationBlockedByPsf'; Severity = 'Warning'; Symptom = '.'; Recommendation = '.'; Evidence = 'PsfLauncher64.exe'; AppId = 'App' }
-            )
-            SuggestedFixups = @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' )
+    Context '-AddAppIsolation' {
+
+        BeforeAll {
+            $finding = { param($category, $more = @{ Evidence = '.' }) [pscustomobject](@{ Category = $category; Severity = 'Warning'; Symptom = '.'; Recommendation = '.'; AppId = 'App' } + $more) }
+            $clsid = '11112222-3333-4444-5555-666677778888'
+            $script:IsolationReport = [pscustomobject]@{
+                PackagePath     = 'C:\nope.msix'
+                SuggestedFixups = @((New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log'), (New-MsixPsfEnvVarConfig -Variables @{ A = 'b' }))
+                Findings        = @(
+                    & $finding 'PSF'
+                    & $finding 'NestedPackage' @{ Evidence = 'App\Inner.msix' }
+                    & $finding 'ShellExt' @{ ShellEntries = @([pscustomobject]@{ Type = 'ShellExt'; Target = '*'; HandlerName = 'Menu'; Clsid = $clsid; DllPath = 'x'; VfsDllPath = 'App\ext.dll' }) }
+                    & $finding 'ManifestFix:ShellHandlerExtension' @{ ShellHandlerEntries = @([pscustomobject]@{ Kind = 'Preview'; FileType = '.lab'; FtaName = 'lab'; Clsid = $clsid; VfsDllPath = 'App\ext.dll'; CanAutoFix = $true }) }
+                    & $finding 'ComServer' @{ ComEntries = @([pscustomobject]@{ Clsid = '11112222-3333-4444-5555-666677779999'; ServerType = 'InProc'; VfsDllPath = 'App\ext.dll'; ThreadingModel = 'Both' }) }
+                    & $finding 'ManifestFix:PackagedService' @{ ServiceEntries = @([pscustomobject]@{ Name = 'Svc'; VfsExecutable = 'App\svc.exe'; StartupType = 'auto'; StartAccount = 'localService'; Dependencies = @(); CanAutoFix = $true }) }
+                )
+            }
+            function script:Get-IsolationPlan {
+                param($Report, [hashtable]$With)
+                $out = Invoke-MsixAutoFixFromAnalysis -Report $Report -DryRun -AddAppIsolation @With 6>&1
+                $script:Log = $out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | Out-String -Width 4096
+                @($out | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] }).Plan
+            }
         }
-        $r = Invoke-MsixAutoFixFromAnalysis -Report $stub -DryRun -AddAppIsolation
-        $r.Plan.Stage | Should -Contain 'RemovePsfForIsolation'
-        $r.Plan.Stage | Should -Contain 'AddAppIsolation'
-        $r.Plan.Stage | Should -Not -Contain 'InjectPsf'
+
+        It 'comes last, after everything that <Name> can have' -ForEach @(
+            @{ Name = 'a plain AppContainer'; With = @{}
+               Stages = 'InjectPsf', 'AddAppIsolation'
+               Skipped = 'AddPackagedServices', 'ImportSparseShellExtension', 'AddLegacyContextMenu', 'AddShellHandlerExtensions', 'AddComServer' }
+            @{ Name = 'a silo'; With = @{ IsolationMode = 'AppSilo' }
+               Stages = 'ImportSparseShellExtension', 'AddLegacyContextMenu', 'StripLegacyShellRegistry', 'AddShellHandlerExtensions', 'AddComServer', 'InjectPsf', 'AddAppIsolation'
+               Skipped = @('AddPackagedServices') }
+            @{ Name = 'a silo without its COM server'; With = @{ IsolationMode = 'AppSilo'; RemoveComServerForIsolation = $true }
+               Stages = 'InjectPsf', 'AddAppIsolation'
+               Skipped = 'AddPackagedServices', 'ImportSparseShellExtension', 'AddLegacyContextMenu', 'AddShellHandlerExtensions', 'AddComServer' }
+        ) {
+            $plan = Get-IsolationPlan $script:IsolationReport $With
+            $plan.Stage | Should -Be $Stages
+            @([regex]::Matches($script:Log, 'Skipping (\w+):') | ForEach-Object { $_.Groups[1].Value }) | Should -Be $Skipped
+        }
+
+        It 'injects PSF without its file redirection' {
+            $plan = Get-IsolationPlan $script:IsolationReport @{}
+            @(($plan | Where-Object Stage -eq 'InjectPsf').Steps.Args.Fixups).dll | Should -Be @('EnvVarFixup.dll')
+            $script:Log | Should -Match 'Skipping the file redirection of PSF'
+            $without = Invoke-MsixAutoFixFromAnalysis -Report $script:IsolationReport -DryRun 6>$null
+            @(($without.Plan | Where-Object Stage -eq 'InjectPsf').Steps.Args.Fixups).dll | Should -Be @('FileRedirectionFixup.dll', 'EnvVarFixup.dll')
+        }
+
+        It 'passes on -IsolationCapabilities, also an empty list' {
+            $report = [pscustomobject]@{ PackagePath = 'C:\nope.msix'; Findings = @(); SuggestedFixups = @() }
+            foreach ($caps in @(), @('internetClient')) {
+                $step = (Get-IsolationPlan $report @{ IsolationMode = 'AppSilo'; IsolationCapabilities = $caps }).Steps[0]
+                $step.Args.ContainsKey('Capabilities') | Should -BeTrue
+                @($step.Args.Capabilities) | Should -Be $caps
+            }
+            (Get-IsolationPlan $report @{ IsolationMode = 'AppSilo' }).Steps[0].Args.ContainsKey('Capabilities') | Should -BeFalse -Because 'Add-MsixAppIsolation has its own default'
+        }
+
+        It 'does not isolate an app with a COM server in AppContainer mode, unless it may take it out' {
+            $report = [pscustomobject]@{ PackagePath = 'C:\nope.msix'; Findings = @(& $finding 'IsolationBlockedByComServer'); SuggestedFixups = @() }
+            Get-IsolationPlan $report @{} | Should -BeNullOrEmpty
+            $script:Log | Should -Match 'Skipping AddAppIsolation: .*windows\.comServer.*-IsolationMode AppSilo.*-RemoveComServerForIsolation'
+            (Get-IsolationPlan $report @{ IsolationMode = 'AppSilo' }).Stage | Should -Be @('AddAppIsolation')
+            (Get-IsolationPlan $report @{ RemoveComServerForIsolation = $true }).Stage | Should -Be @('AddAppIsolation')
+        }
     }
 }
 

@@ -5,6 +5,91 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.11 - 2026-12-23 — App isolation, measured on running apps
+
+Earlier versions only looked at the manifest. This time the packages were installed and started in
+Windows Sandbox (Windows 11 24H2, build 26100), and the token of the running app decided.
+
+### Fixed: `-Mode AppSilo`
+
+- **An app that was isolated with `-Mode AppSilo` did not start.** Windows reads the `uap18` attributes
+  only when `MaxVersionTested` is `10.0.26226.0` or higher, and the module set it to
+  `10.0.26100.0`. The app then fell back to a plain AppContainer, and there it does not start with the
+  default capability `isolatedWin32-promptForAccess` (0x80070057). It is raised to `10.0.26226.0`
+  now: the silo is active, and Windows asks the user for files. Packages that 0.71.1 or later made
+  with `-Mode AppSilo` have to be isolated again.
+  This was also the reason that 0.71.0 did not isolate, not the entry point or `runFullTrust`, as
+  the text of 0.71.1 says.
+- **The app keeps its COM server, Explorer context menu and toast activation.** In a silo they are
+  allowed, with `runFullTrust`. `-RemoveComServer` is no longer necessary there. To pack such an app,
+  MakeAppx has to be the one of Windows SDK 10.0.26100 or later. The cmdlet warns for an older one.
+- **The app itself can start its COM server from the silo.** Windows refuses that by default
+  (0x80070005), also when the server is the app's own. The cmdlet sets
+  `LaunchAndActivationPermission` on a server that has none: who could start it still can, and now
+  also an isolated app with `runFullTrust`. Other isolated apps cannot.
+- Network capabilities such as `internetClient` are a plain `<Capability>` in both modes now. In this
+  mode it was `rescap:Capability`, which worked too.
+
+### Fixed: both modes
+
+- **MakeAppx refused many isolated packages (0x80080204)**: with a startup task, firewall rule, service,
+  shell verb, AutoPlay handler, share target, app extension or full trust process, and with an alias that
+  has the full-trust entry point. The same happened when `-AppId` isolated one of the apps, because the
+  others lost the `runFullTrust` that they need. `runFullTrust` stays now when something needs it. The log
+  says what, and that Windows then lets the app use the internet. In a plain AppContainer some of these
+  are impossible. The cmdlet then stops and names them.
+- **An alias or startup task of the app starts it isolated too.** What stays at full trust, such as a
+  service or an alias for another program in a silo, is named in a warning.
+- **`-RemoveComServer` left things behind that MakeAppx refuses**: toast activation, and preview and
+  thumbnail handlers. With `-AppId` it now leaves the COM servers of the other apps and those on package
+  level alone.
+- **A program without relocation information is refused now.** Windows does not start it in an
+  AppContainer (0x8007026F).
+- **A package with a certificate in it (`windows.certificates`) is refused with an `isolatedWin32-*`
+  capability**, and that includes the default of `-Mode AppSilo`. Windows does not install such a
+  package (0x80073CF6). `-Capabilities @()` gives a silo in which Windows does not ask for files.
+- UWP apps in the package stay as they are. They got the partial-trust entry point.
+- **An app that starts through PSF runs isolated too.** The cmdlet said that it would not. Only the file
+  redirection of PSF does not work: that fixup does not load in an AppContainer, and the cmdlet warns.
+  For an app that writes in its own folder, `Set-MsixInstalledLocationVirtualization` works in both modes.
+
+### Fixed: `Remove-MsixAppIsolation`
+
+- It changes only the apps that are isolated, and their extensions. It used to give every app of the
+  package the full-trust entry point, also a UWP app.
+- New parameter `-MinVersion`, to undo the `MinVersion` that `-Mode AppSilo` raised.
+
+### Fixed: `Test-MsixIsolation`, `Get-MsixIsolationCapability` and `Get-MsixIsolationAdvice`
+
+- `Test-MsixIsolation` says what the process gets, not what the manifest asks for. It knows that
+  `MaxVersionTested` decides, that `runFullTrust` does not switch the isolation off, and which packages
+  Windows does not install or start. `Notes` is new, and for a running process `Mode` and `IsAppSilo`.
+- `Get-MsixIsolationCapability` returns only capabilities that exist: the 13 "extended" names, such as
+  `isolatedWin32-internetClient` and `isolatedWin32-fullFileSystemAccess`, are unknown to Windows and give
+  an app nothing. `Add-MsixAppIsolation` warns for them. The network capabilities are in the list now, and
+  `Mode` says where a capability works.
+- `Get-MsixIsolationAdvice` suggests `internetClient` for the network in both modes, and in AppContainer
+  mode no longer capabilities with which the app does not start. It says so when no capability helps.
+
+### Changed
+
+- **AutoFix with `-AddAppIsolation` isolates the app last, and leaves out only what does not work then.**
+  It keeps the PSF of the package and adds the PSF fixups of the report, except file redirection. It took
+  PSF out before, and added none. With `-IsolationMode AppSilo` it also keeps and adds COM servers,
+  Explorer menus and shell handlers. In AppContainer mode it looks before its first change whether the
+  app has something that is not possible there, and names it. A COM server on package level is not in
+  the way any more. `-IsolationCapabilities @()` now gives a silo without any capability.
+- The static analysis no longer says that PSF has to go before isolation. `IsolationBlockedByPsf` is now
+  `IsolationLosesFileRedirection`, and only for a package that uses PSF's file redirection.
+  `IsolationBlockedByComServer` names the app that has the COM server.
+- `Add-MsixPackageCertificate` refuses a package whose app is isolated with an `isolatedWin32-*`
+  capability: Windows would not install it.
+- The help and `TEST-PLAN.md` describe the limits that were seen on build 26100. After a Yes for one
+  file, Windows denies an app in a silo the other files in that folder, without asking. Once the user
+  has answered a prompt, picked a file in the file dialog or opened one with the app, renaming and
+  replacing files fails everywhere, also in its own package data. And an isolated app cannot print
+  through GDI, except a 32-bit app in a silo with `isolatedWin32-print`.
+
 ## v0.75.10 - 2026-12-23 — Start scripts that can stop an app, and other smaller fixes
 
 The review of 0.75.6 also turned up smaller problems, which 0.75.7 left open. This release fixes

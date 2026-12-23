@@ -1128,8 +1128,13 @@ function Invoke-MsixAutoFixFromAnalysis {
     }
 
     # Stage 4 — PSF fixups (only those NOT already covered by stage 2)
+    # Stage 2 lets the app write in its own folder only. A folder outside the
+    # package still needs its rule.
+    $outside = @($Report.Findings | Where-Object { $_.Category -eq 'FileRedirectionFixup' -and $null -eq (_MsixGetOwnFolderWrite -Finding $_) } |
+        ForEach-Object { _MsixGetNamedBase -Recommendation $_.Recommendation })
     $kept = @($Report.SuggestedFixups | Where-Object {
-        $_ -and -not ($hasOwnFolderFix -and $_.dll -in 'FileRedirectionFixup.dll', 'MFRFixup.dll')
+        $_ -and -not ($hasOwnFolderFix -and $_.dll -in 'FileRedirectionFixup.dll', 'MFRFixup.dll' -and
+            -not @($_.config.redirectedPaths.packageRelative | Where-Object { $_ -and $_.base -in $outside }).Count)
     })
     if (-not $PreferManifestOverPsf) {
         # The report suggests no PSF for files that only look writable.

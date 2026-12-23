@@ -101,8 +101,12 @@ Add-MsixPsfV2 `
 
 `-Base` is a folder in the package, and also stands for the same folder on the
 disk: `VFS/ProgramFilesX64/App` for `C:\Program Files\App`,
-`VFS/Common AppData/App` for `C:\ProgramData\App`. For multiple fixups, build
-them separately and pass an array to `-Fixups`.
+`VFS/Common AppData/App` for `C:\ProgramData\App`. More names are in
+`docs/fixup-FileRedirection.md`. For multiple fixups, build them separately and
+pass an array to `-Fixups`.
+
+When a trace or a Process Monitor capture shows that the app could not write in
+such a folder, the analysis of section 11 adds this rule for you.
 
 ---
 
@@ -218,6 +222,19 @@ Which setting for which place:
 | AppData, and other programs must see the files | `Set-MsixFileSystemWriteVirtualization` |
 | HKCU, and other programs must see the keys | `Set-MsixRegistryWriteVirtualization` |
 | HKLM | no manifest setting; PSF RegLegacyFixups (`docs/fixup-RegLegacy.md`) |
+
+On Windows 11, `Set-MsixRegistryWriteVirtualization` can also do this for one key
+and keep the rest of HKCU private:
+
+```powershell
+Set-MsixRegistryWriteVirtualization `
+    -ExcludedKeys 'HKEY_CURRENT_USER\Software\Contoso' `
+    -PackagePath 'C:\drop\App.msix' `
+    -OutputPath  'C:\drop\App-key.msix'
+```
+
+Windows 10 does not know this list. There, the app writes all its keys in the real
+HKCU.
 
 ---
 

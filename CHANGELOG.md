@@ -5,6 +5,59 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.9 - 2026-12-23 — Writes to fixed folders, and three settings that did nothing
+
+Four errors turned up while the write access of 0.75.8 was measured. This release fixes them. The
+packages that the module makes were run in Windows Sandbox.
+
+### Fixed
+
+- **A write to `C:\Program Files\<app>` or `C:\ProgramData\<app>` that fails** gave no finding, and
+  AutoFix did nothing. The report names the folder now, from a trace and from a Process Monitor
+  capture, and AutoFix adds PSF FileRedirection with that folder as base. Next to it, the app can
+  still get the manifest setting for its own folder. "Path not found" counts as well as "access
+  denied": it is the answer when the folder is only in the package. An app that looks for another
+  program gets it too, so it only counts in a folder with the name of the app, of its publisher, or
+  of a folder in the package. The log names the other folders. `ConvertFrom-MsixTraceToFinding` has
+  a new parameter for those names, `-AppName`. Without it, only "access denied" counts there.
+- **Reads, and other programs, in `C:\Program Files`.** From a Process Monitor capture, the report
+  took every denied call there for a write of the app. Now a denied read gives no finding, and a
+  program that is not in the package only counts in a folder with a name from the package.
+  `Compare-MsixTrace` tells reading a file from writing it too. It counts denied writes in these
+  folders now, of every program unless you give `-ProcessName`.
+- **A key under HKLM that is not there.** `ConvertFrom-MsixTraceToFinding` took every failed call
+  under HKLM for a write, also when the app only looked for a key, and AutoFix added PSF. Now only
+  a denied call counts. PSF adds no keys, so it does not help with the others.
+- **`New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative`** wrote a rule that PSF does not
+  read. `config.json` now has the name that PSF uses for the folder, such as `VFS/Personal` for
+  Documents. A folder that PSF does not know is an error. For a package that an older version made,
+  run `Add-MsixPsfV2 -Fixups @()` once. The rule starts to work then, so test the app again.
+- **Rules for a folder outside the package that did nothing.** PSF only follows them in a package with
+  a `VFS` folder, and in a 32-bit program it has another name for `C:\Program Files`. `Add-MsixPsfV2`
+  takes care of both. It adds the folder with a small text file (`VFS\psf.txt`), which
+  `Remove-MsixPsf` removes again, and a second rule with the other name.
+- **`Set-MsixRegistryWriteVirtualization -ExcludedKeys`** gave a package that MakeAppx refuses
+  (C00CE015), or whose list Windows ignores. The key is the text of its element now, and
+  `MaxVersionTested` becomes at least 10.0.20348.0.
+- The documentation said that PSF `RegLegacyFixups` helps when a key is not there. It does not.
+
+### Measured
+
+Windows Sandbox (build 26100), with packages that AutoFix and `Add-MsixPsfV2` made, a 64-bit and a
+32-bit test program, and users with and without administrator rights:
+
+| The app writes in | Without a rule | With the rule |
+|---|---|---|
+| `C:\Program Files\<app>`, also `(x86)` and `Common Files` | path not found | works |
+| `C:\ProgramData\<app>`, when the package holds that folder | path not found | works |
+| Documents and the desktop (`knownFolderRelative`) | works, in the real folder | works, in the private folder of the package |
+
+The files are still there when the app starts again. A rule with `-PathType packageDriveRelative` does
+nothing in PSF v2026.07.01. The help says what to use instead.
+
+With `-ExcludedKeys`, only the keys in the list are in the user's real HKCU. In a package with
+`MaxVersionTested` 10.0.19041.0, Windows 11 ignored the list, and all keys were there.
+
 ## v0.75.8 - 2026-12-22 — The setting that lets an app write in its own folder
 
 Windows does not let a packaged app write next to its own program. For that, the compatibility

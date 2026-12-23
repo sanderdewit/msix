@@ -1,7 +1,8 @@
 # FileRedirectionFixup
 
-Redirects file I/O that would otherwise fail because the target lives inside
-the read-only package install location (`C:\Program Files\WindowsApps\…`).
+Redirects file I/O that would otherwise fail: in the read-only install location of
+the package (`C:\Program Files\WindowsApps\…`), or in a folder that the package
+holds for another place, such as `C:\ProgramData\<App>`.
 
 **Reference:** [Package Support Framework](https://learn.microsoft.com/windows/msix/psf/package-support-framework)
 
@@ -17,6 +18,13 @@ also loads. Use this fixup when:
 - the app writes to a fixed path such as `C:\Program Files\<App>` or
   `C:\ProgramData\<App>`. The manifest setting does not cover those.
 
+For the second case, give a trace or a Process Monitor capture to
+`Invoke-MsixInvestigation`. The report names each of these folders where the app
+could not write (`ACCESS DENIED` or `PATH NOT FOUND`), and
+`Invoke-MsixAutoFixFromAnalysis` adds the rule for it. An app that looks for another
+program also gets `PATH NOT FOUND`. So that only counts in a folder with the name of
+the app, of its publisher, or of a folder in the package. The log names the others.
+
 Do not use it for Chromium-based apps (Chrome, Edge, Electron): they do not work
 well with PSF.
 
@@ -24,17 +32,39 @@ What it does not do:
 
 - A DLL that the app saves in a redirected folder does not load.
 - A file of the package that the app deletes stays visible.
-- When the program is not under `VFS` in the package, PSF only redirects files in
-  folders that are in the package. A file in a folder that the app makes itself
-  fails with "path not found" (error 3).
+- When the program is not under `VFS` in the package, the app cannot save a file in
+  a folder that it makes itself next to the program: "path not found" (error 3).
 
-## Three modes
+## Which folder
 
-| Mode                  | What it does                                                                 |
-|-----------------------|-------------------------------------------------------------------------------|
-| `packageRelative`     | Redirects writes to a path INSIDE the package back to per-user storage.       |
-| `packageDriveRelative`| Redirects writes to a drive-rooted path (`C:\App\logs`).                      |
-| `knownFolderRelative` | Redirects writes inside a known folder (Documents, AppData, …).               |
+`-Base` is a folder of the package. PSF has a name under `VFS` for every other folder
+of the PC, also when the package does not hold it:
+
+| The app writes in                 | `-Base`                         |
+|-----------------------------------|---------------------------------|
+| `C:\Program Files\App`            | `VFS/ProgramFilesX64/App`       |
+| `C:\Program Files (x86)\App`      | `VFS/ProgramFilesX86/App`       |
+| `C:\Program Files\Common Files\App` | `VFS/ProgramFilesCommonX64/App` |
+| `C:\ProgramData\App`              | `VFS/Common AppData/App`        |
+| `%LOCALAPPDATA%\App`              | `VFS/Local AppData/App`         |
+| `Documents\App`                   | `VFS/Personal/App`              |
+| `Desktop\App`                     | `VFS/ThisPCDesktopFolder/App`   |
+| `C:\App`                          | `VFS/AppVPackageDrive/App`      |
+
+`Add-MsixPsfV2` takes care of two things that these rules need:
+
+- The package must have a `VFS` folder. When it is not there, the cmdlet adds one with
+  a small text file in it.
+- In a 32-bit program, PSF calls `C:\Program Files\App`
+  `VFS/AppVPackageDrive/Program Files/App`. The cmdlet adds a second rule with that
+  name.
+
+With `-PathType knownFolderRelative` you can use the usual names: `Documents/App`,
+`Desktop/App`, `ProgramData/App`, `LocalAppData/App` or `RoamingAppData/App`.
+`config.json` gets the name from the table.
+
+`-PathType packageDriveRelative` is a third form of PSF, for the drive of the package.
+PSF v2026.07.01 does nothing with such a rule, so use `VFS/AppVPackageDrive/App`.
 
 ## Examples
 
@@ -76,14 +106,24 @@ Add-MsixPsfV2 -PackagePath app.msix -Fixups @($logs, $ini) -Pfx ... -PfxPassword
 
 ### Known-folder redirect
 
+What the app saves in `Documents\Contoso` goes to the private folder of the package:
+
 ```powershell
 $kf = New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative `
-    -Base 'Documents' -Patterns '.*\.csv'
+    -Base 'Documents/Contoso' -Patterns '.*'
 ```
+
+```json
+"packageRelative": [ { "base": "VFS/Personal/Contoso", "patterns": [".*"] } ]
+```
+
+Versions before 0.75.9 wrote this rule in a form that PSF does not read. Run
+`Add-MsixPsfV2 -Fixups @()` once on such a package to correct it. The rule starts to
+work then, so test the app again.
 
 ## Notes
 
-- Files redirected from a folder of the package are in
+- Redirected files are in
   `%LocalAppData%\Packages\<PFN>\LocalCache\Local\Microsoft\WritablePackageRoot\…`
   — readable from outside the container, useful when admins want to retrieve
   user data. `Set-MsixInstalledLocationVirtualization` uses the same folder.

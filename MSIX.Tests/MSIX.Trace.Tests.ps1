@@ -95,6 +95,70 @@ Describe 'Trace Fixup parser' -Tag 'Trace' {
             $finding = ConvertFrom-MsixTraceToFinding -Failures @($f)
             $finding.Category | Should -Be 'RegLegacyFixups'
         }
+        It 'an HKLM key that is not there is no finding (<Result>)' -ForEach @(
+            @{ Result = 'NAME_NOT_FOUND' }
+            @{ Result = 'PATH_NOT_FOUND' }
+        ) {
+            # Apps look for keys all the time. PSF does not add a missing key.
+            $rows = foreach ($path in 'HKLM\SOFTWARE\Foo', 'HKEY_LOCAL_MACHINE\SOFTWARE\Foo') {
+                [pscustomobject]@{ Function='RegOpenKeyExW'; Path=$path; Result=$Result; ProcessId=1; ThreadId='A' }
+            }
+            ConvertFrom-MsixTraceToFinding -Failures $rows | Should -BeNullOrEmpty
+        }
+        It '<Function> <Path>, <Result>: <Expected>' -ForEach @(
+            # A write in the app's folder outside the package. PSF needs that folder.
+            @{ Path = 'C:\Program Files\App\log.txt';                          Result = 'ACCESS_DENIED';  Expected = 'VFS/ProgramFilesX64/App/' }
+            @{ Path = 'C:\Program Files\App\log.txt';                          Result = 'PATH_NOT_FOUND'; Expected = 'VFS/ProgramFilesX64/App/' }
+            @{ Path = '\\?\C:\ProgramData\App\logs\today\log.txt';             Result = 'PATH_NOT_FOUND'; Expected = 'VFS/Common AppData/App/' }
+            @{ Path = 'C:/ProgramData/App/log.txt';                            Result = 'ACCESS DENIED';  Expected = 'VFS/Common AppData/App/' }
+            @{ Path = 'c:\program files (x86)\App\log.txt';                    Result = 'ACCESS_DENIED';  Expected = 'VFS/ProgramFilesX86/App/' }
+            @{ Path = 'C:\Program Files\Common Files\App\log.txt';             Result = 'ACCESS_DENIED';  Expected = 'VFS/ProgramFilesCommonX64/App/' }
+            @{ Path = 'C:\Program Files (x86)\Common Files\App\log.txt';       Result = 'ACCESS_DENIED';  Expected = 'VFS/ProgramFilesCommonX86/App/' }
+            @{ Path = "C:\ProgramData\Tom's App\log.txt";                      Result = 'ACCESS_DENIED';  Expected = "VFS/Common AppData/Tom's App/" }
+            @{ Path = 'C:\ProgramData\Edit++\log.txt';                         Result = 'PATH_NOT_FOUND'; Expected = 'VFS/Common AppData/Edit++/' }
+            # Never all of ProgramData, however the app spells the path.
+            @{ Path = 'C:\ProgramData\\App\\log.txt';                          Result = 'ACCESS_DENIED';  Expected = 'VFS/Common AppData/App/' }
+            @{ Path = 'C:\ProgramData\'; Function = 'CreateDirectoryW';         Result = 'ACCESS_DENIED';  Expected = $null }
+            @{ Path = 'C:\ProgramData\..\log.txt';                             Result = 'ACCESS_DENIED';  Expected = $null }
+            # Only looked for, not in a folder of an app, or not there.
+            @{ Path = 'C:\Program Files\Java\bin\java.exe';                    Result = 'PATH_NOT_FOUND'; Expected = $null }
+            # The start of the app's name, as R is of RStudio.
+            @{ Path = 'C:\Program Files\Ap\bin\ap.exe';                        Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\Application Data\*'; Function = 'FindFirstFileW'; Result = 'ACCESS_DENIED'; Expected = $null }
+            @{ Path = 'C:\Program Files\App\x.dll'; Function = 'GetFileAttributesW';   Result = 'ACCESS_DENIED'; Expected = $null }
+            @{ Path = 'C:\Program Files\App\log.txt';                          Result = 'NAME_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\log.txt';                                Result = 'ACCESS_DENIED';  Expected = $null }
+            @{ Path = 'C:\Program Files\Common Files\log.txt';                 Result = 'ACCESS_DENIED';  Expected = $null }
+            @{ Path = 'C:\Program Files\WindowsApps\App_1.0.0.0_x64__a\x\y';   Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\Data\App\log.txt';                                   Result = 'ACCESS_DENIED';  Expected = $null }
+            @{ Path = 'C:\ProgramData\App\x.txt'; Function = 'GetFileAttributesW'; Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\App\*';     Function = 'FindFirstFileW';     Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\App\bin';   Function = 'SetCurrentDirectoryW'; Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\App\x.cab'; Function = 'LZOpenFileW';        Result = 'PATH_NOT_FOUND'; Expected = $null }
+            @{ Path = 'C:\ProgramData\App\logs';  Function = 'CreateDirectoryW';   Result = 'PATH_NOT_FOUND'; Expected = 'VFS/Common AppData/App/' }
+            # An app that makes its folder itself; the same path as a file is not in a folder.
+            @{ Path = 'C:\Program Files\App';     Function = 'CreateDirectoryW';   Result = 'ACCESS_DENIED';  Expected = 'VFS/ProgramFilesX64/App/' }
+            @{ Path = 'C:\Program Files\App';                                  Result = 'ACCESS_DENIED';  Expected = $null }
+            @{ Path = 'C:\Program Files\Common Files'; Function = 'CreateDirectoryW'; Result = 'ACCESS_DENIED'; Expected = $null }
+            @{ Path = 'C:\ProgramData\Microsoft\Crypto\RSA\key';               Result = 'ACCESS_DENIED';  Expected = $null }
+        ) {
+            if (-not $Function) { $Function = 'CreateFileW' }
+            $f = @(ConvertFrom-MsixTraceToFinding -AppName 'App 12.1', 'Edit++' -Failures ([pscustomobject]@{ Function=$Function; Path=$Path; Result=$Result; ProcessId=1; ThreadId='A' }))
+            if (-not $Expected) { $f.Recommendation -join '' | Should -Not -Match '-Base'; return }
+            $f.Count             | Should -Be 1
+            $f[0].Category       | Should -Be 'FileRedirectionFixup'
+            $f[0].Recommendation | Should -Match ([regex]::Escape("-Base '$($Expected.Replace("'", "''"))' "))
+        }
+        It 'names the folder on the PC, and keeps every path in it' {
+            $rows = foreach ($path in 'C:\ProgramData\Other\log.txt', 'C:\ProgramData\App\log.txt', 'C:\ProgramData\App\log.txt') {
+                [pscustomobject]@{ Function='CreateFileW'; Path=$path; Result='PATH_NOT_FOUND'; ProcessId=1; ThreadId='A' }
+            }
+            $f = @(ConvertFrom-MsixTraceToFinding -Failures $rows -AppName 'App', 'Other')
+            $f.Count             | Should -Be 2
+            $f[0].Recommendation | Should -Match ([regex]::Escape('C:\ProgramData\Other'))
+            $f[1].Recommendation | Should -Match ([regex]::Escape('C:\ProgramData\App'))
+            ConvertFrom-MsixTraceToFinding -Failures $rows | Should -BeNullOrEmpty -Because 'without a name, the app may have looked for another program'
+        }
         It 'Deduplicates by category + leaf' {
             $f1 = [pscustomobject]@{ Function='CreateFileW'; Path='C:\Program Files\WindowsApps\a.log'; Result='ACCESS_DENIED'; ProcessId=1; ThreadId='A' }
             $f2 = [pscustomobject]@{ Function='CreateFileW'; Path='C:\Program Files\WindowsApps\a.log'; Result='ACCESS_DENIED'; ProcessId=2; ThreadId='B' }

@@ -508,22 +508,17 @@ Describe 'Set-MsixRegistryWriteVirtualization end-to-end (real package)' -Tag 'I
         $cap | Should -Not -BeNullOrEmpty -Because 'unvirtualizedResources must be added automatically'
     }
 
-    It 'respects -ExcludedKeys and emits the virtualization:ExcludedKey entries' {
-        $out  = Join-Path -Path $script:RegVirtDir -ChildPath 'regvirt-disabled.msix'
-        $out2 = Join-Path -Path $script:RegVirtDir -ChildPath 'regvirt-excl.msix'
-        Test-Path -LiteralPath $out | Should -BeTrue -Because 'earlier test must have produced the base package'
-
+    It '-ExcludedKeys: MakeAppx accepts the keys when it checks them' {
+        # Only in a package that is tested on Windows 11: with an older
+        # MaxVersionTested MakeAppx skips the list, whatever is in it. The old
+        # form with a Key attribute gave C00CE015 here.
+        $out = Join-Path $script:RegVirtDir 'regvirt-excl.msix'
+        $fx  = New-MsixTestFixture -OutputPath (Join-Path $script:RegVirtDir 'win11.msix') -TargetDeviceFamilies @(
+            @{ Name = 'Windows.Desktop'; MinVersion = '10.0.17763.0'; MaxVersionTested = '10.0.22621.0' })
         $keys = @('HKEY_CURRENT_USER\SOFTWARE\Contoso', 'HKEY_CURRENT_USER\SOFTWARE\Contoso\v2')
-        Set-MsixRegistryWriteVirtualization -PackagePath $out -ExcludedKeys $keys -OutputPath $out2 -SkipSigning
+        Set-MsixRegistryWriteVirtualization -PackagePath $fx.PackagePath -ExcludedKeys $keys -OutputPath $out -SkipSigning 6>$null
 
-        [xml]$m   = Get-MsixManifest -Path $out2
-        $virtUri  = Get-MsixManifestNamespaceUri -Prefix 'virtualization'
-        $virtNode = $m.Package.Properties.SelectSingleNode(
-            "*[local-name()='RegistryWriteVirtualization' and namespace-uri()='$virtUri']")
-        $virtNode | Should -Not -BeNullOrEmpty -Because 'virtualization:RegistryWriteVirtualization must be present when ExcludedKeys are supplied'
-
-        $keyNodes = @($virtNode.SelectNodes(".//*[local-name()='ExcludedKey']"))
-        $keyNodes.Count | Should -Be 2 -Because 'both excluded keys must appear in the manifest'
-        ($keyNodes | ForEach-Object { $_.GetAttribute('Key') }) | Should -Contain 'HKEY_CURRENT_USER\SOFTWARE\Contoso'
+        [xml]$m = Get-MsixManifest -Path $out
+        @($m.SelectNodes("/*/*[local-name()='Properties']/*/*/*[local-name()='ExcludedKey']")).InnerText | Should -Be $keys
     }
 }

@@ -51,6 +51,7 @@ function _MsixLoadTraceFailureRows {
                 }
                 Path      = [string]$r.Path
                 Result    = [string]$r.Result
+                Detail    = [string]$r.Detail     # shows whether CreateFile was to read or to write
                 Raw       = [string]$r.Path
             }
         }
@@ -67,10 +68,12 @@ function _MsixLoadTraceFailureRows {
 
 # ---------------------------------------------------------------------------
 # Private: stable match key for a normalised trace row.
-# Captures (Operation, Path, Result) — same failure means same triple.
+# Captures (Operation, Path, Result), and whether a CreateFile only reads.
 # ---------------------------------------------------------------------------
 function _MsixTraceRowKey([psobject]$Row) {
-    '{0}|{1}|{2}' -f $Row.Function, $Row.Path, $Row.Result
+    # In a ProcMon capture, reading and writing a file are both a CreateFile.
+    $reads = $Row.Function -eq 'CreateFile' -and (_MsixTestReadCall -Call "CreateFile $($Row.Detail)")
+    '{0}|{1}|{2}|{3}' -f $Row.Function, $Row.Path, $Row.Result, $reads
 }
 
 
@@ -189,6 +192,8 @@ function Compare-MsixTrace {
         rows that share all three are treated as the same failure regardless of
         which PID/TID emitted them.
 
+        In a ProcMon capture, reading a file and writing it are two failures.
+
         Findings are produced by ConvertFrom-MsixTraceToFinding so the output
         shape is identical to what Get-MsixStaticAnalysis emits — making the
         diff consumable by Invoke-MsixAutoFixFromAnalysis and the SARIF emitter.
@@ -280,8 +285,8 @@ function Compare-MsixTrace {
 
     # Raw-row counts are reported alongside the categorised-finding counts so
     # uncategorised regressions (failures on paths ConvertFrom-MsixTraceToFinding
-    # doesn't map to a known fixup category — anything outside System32 /
-    # WindowsApps / HKLM / LoadLibrary) don't silently disappear from the
+    # doesn't map to a known fixup category; the warning below says what it does
+    # map) don't silently disappear from the
     # summary. A user reading IntroducedCount=0 alongside IntroducedRowCount=3
     # immediately sees the asymmetry and knows to inspect the raw rows.
     $summary = [pscustomobject]@{
@@ -298,7 +303,7 @@ function Compare-MsixTrace {
 
     if ($summary.IntroducedRowCount -gt $summary.IntroducedCount) {
         $uncat = $summary.IntroducedRowCount - $summary.IntroducedCount
-        Write-MsixLog -Level Warning -Message ("TraceDelta: {0} introduced row(s) did not map to any known fixup category and are NOT reflected in IntroducedCount. Inspect the raw trace for paths outside System32 / WindowsApps / HKLM / LoadLibrary." -f $uncat)
+        Write-MsixLog -Level Warning -Message ("TraceDelta: {0} introduced row(s) did not map to any known fixup category and are NOT reflected in IntroducedCount. Inspect the raw trace for them. What does map: failures in System32 and WindowsApps, failed LoadLibrary calls, and denied writes in Program Files, ProgramData and HKLM." -f $uncat)
     }
 
     Write-MsixLog -Level Info -Message ("TraceDelta: resolved={0}  persisted={1}  introduced={2}  improvement={3}%%" `

@@ -46,6 +46,99 @@ $script:FailurePatternMap = @(
 # The uap10 setting is only for that path. A write to C:\Program Files\<app> or
 # C:\ProgramData\<app> still fails with it; PSF redirects those too.
 
+# Where installers put an app, and what that folder is called under VFS in a
+# package. Common Files first, as it is in Program Files.
+$script:AppFolderRoots = [ordered]@{
+    'C:\Program Files\Common Files\'       = 'ProgramFilesCommonX64'
+    'C:\Program Files (x86)\Common Files\' = 'ProgramFilesCommonX86'
+    'C:\Program Files\'                    = 'ProgramFilesX64'
+    'C:\Program Files (x86)\'              = 'ProgramFilesX86'
+    'C:\ProgramData\'                      = 'Common AppData'
+}
+
+function _MsixTestReadCall {
+    # Whether a call only reads: from the function in a trace, or the operation and
+    # the details of a Process Monitor row. That one shows read access as well for a
+    # folder that the app makes, but "Disposition: Open" only for what exists.
+    [OutputType([bool])]
+    param([string]$Call)
+    return $Call -match '^(Find|Get|Load|LZOpen|Query|Read|SetCurrentDirectory)' -or
+        ($Call -match 'Disposition: Open\b' -and $Call -notmatch 'Desired Access: [^:]*(Write|Append|Delete|All Access)')
+}
+
+function _MsixGetOutsideWrite {
+    <#
+    The folder outside the package where an app cannot write, from one row of a
+    trace or a Process Monitor capture. For C:\ProgramData\App\x.log:
+      Folder  C:\ProgramData\App
+      Base    VFS/Common AppData/App/, what PSF calls that folder
+      Advice  what to do about it
+    $false for a call there that is not a failed write of the app, and nothing for
+    any other place. -Call is what _MsixTestReadCall takes.
+
+    Not only "access denied" counts. The app sees a folder that is in the package,
+    but it is not on the PC, so for Windows the path of a new file does not exist.
+    An app that looks for a program that is not installed gets "path not found" as
+    well. So that only counts in a folder of the app: a name in -AppName starts
+    with the name of the folder. With -AnyProgram, for a row that can be of another
+    program, "access denied" only counts there too. -Skipped gets the other folders.
+    #>
+    [OutputType([pscustomobject], [bool])]
+    param(
+        [string]$Call,
+        [string]$Path,
+        [string]$Result,
+        [string[]]$AppName,
+        [switch]$AnyProgram,
+        [System.Collections.Generic.HashSet[string]]$Skipped
+    )
+
+    $denied = $Result -match 'ACCESS[ _]?DENIED'
+    if (-not $denied -and $Result -notmatch 'PATH[ _]NOT[ _]FOUND') { return }
+
+    # As Windows reads the path: 'C:/ProgramData\\App' and 'C:\ProgramData\x\..\App'
+    # are the same folder. .NET Framework refuses some paths, such as very long ones.
+    $file = $Path.Replace('/', '\') -replace '^\\[\\?]\?\\'
+    if ($file -match '^[A-Za-z]:\\') {
+        try { $file = [IO.Path]::GetFullPath($file) } catch { $file = $file -replace '\\{2,}', '\' }
+    }
+    foreach ($root in $script:AppFolderRoots.Keys) {
+        if (-not $file.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $app, $rest = $file.Substring($root.Length) -split '\\', 2
+        # Not a folder of Windows, and not a file outside any folder. The path is
+        # the folder itself when the app tries to make it.
+        if ($app -in '', 'Common Files', 'Microsoft', 'WindowsApps' -or -not ($rest -or $Call -match 'CreateDirectory|Options: Directory')) { return }
+        if (_MsixTestReadCall -Call $Call) { return $false }
+        # As a whole word: the folder R is not of the app RStudio.
+        $word = "^$([regex]::Escape($app))(?!\p{L})"
+        if (($AnyProgram -or -not $denied) -and -not @($AppName | Where-Object { $_ -match $word }).Count) {
+            if ($null -ne $Skipped) { $null = $Skipped.Add("$root$app") }
+            return $false
+        }
+        $base = "VFS/$($script:AppFolderRoots[$root])/$app/"
+        return [pscustomobject]@{
+            Folder = "$root$app"
+            Base   = $base
+            Advice = "App cannot write in $root$app. No manifest setting allows that. Apply FileRedirectionFixup -Base '$(_MsixEscapeSingleQuote $base)' -Patterns '.*'."
+        }
+    }
+}
+
+function _MsixWriteSkippedFolder {
+    # What _MsixGetOutsideWrite left out, so that no failed write is left out in silence.
+    param([System.Collections.Generic.HashSet[string]]$Folder)
+    if ($Folder.Count -gt 0) {
+        Write-MsixLog -Level Info -Message "No finding for failed calls in these folders, as nothing shows that they belong to the app: $($Folder -join ', ')."
+    }
+}
+
+function _MsixGetNamedBase {
+    # The folder that a recommendation names as -Base '...', or nothing.
+    [OutputType([string])]
+    param([AllowNull()] [string]$Recommendation)
+    if ($Recommendation -match "-Base '((?:[^']|'')*)'") { return $matches[1].Replace("''", "'") }
+}
+
 function _MsixGetOwnFolderWrite {
     # The folder of the package where the app writes according to this finding,
     # as -Base for New-MsixPsfFileRedirectionConfig: 'VFS/ProgramFilesX64/App/',
@@ -53,9 +146,8 @@ function _MsixGetOwnFolderWrite {
     [OutputType([string])]
     param([Parameter(Mandatory)] $Finding)
 
-    if ($Finding.Category -eq 'ManifestFix:InstalledLocationVirtualization' -and
-        $Finding.Recommendation -match "-Base '((?:[^']|'')*)'") {
-        return $matches[1].Replace("''", "'")
+    if ($Finding.Category -eq 'ManifestFix:InstalledLocationVirtualization') {
+        return _MsixGetNamedBase -Recommendation $Finding.Recommendation
     }
     if ($Finding.Category -eq 'FileRedirectionFixup' -and
         $Finding.Symptom -match "\\WindowsApps\\[^\\]+\\((?:.+\\)?)[^\\]+' returned .*ACCESS[ _]?DENIED") {
@@ -522,11 +614,29 @@ function Get-MsixCompatibilityReport {
         single report object with recommended fixup hashtables ready to feed
         into Add-MsixPsfV2 / Invoke-MsixPipeline.
 
+    .DESCRIPTION
+        With a trace or a procmon log, the report also shows where the app was
+        denied to write, and what helps:
+          its own folder          Set-MsixInstalledLocationVirtualization
+          C:\Program Files\<app>  PSF FileRedirection with that folder as base; no
+          C:\ProgramData\<app>    manifest setting allows it
+          HKLM                    PSF RegLegacyFixups
+
+        "Path not found" counts too for those two folders: that is the answer when
+        the folder is only in the package. An app that looks for another program
+        gets it as well, so the folder must have the name of the app, of its
+        publisher, or of a folder in the package. The log names the others.
+        Without -ProcessName, that also holds for "access denied" to a program that
+        is not in the package: a procmon log has every program on the PC.
+
     .PARAMETER PackagePath
         The .msix file.
 
     .PARAMETER PmlPath
         Optional procmon log captured with Invoke-MsixProcMonCapture.
+
+    .PARAMETER TraceLogPath
+        Optional trace log. See Get-MsixTraceFailure.
 
     .PARAMETER ProcessName
         Optional procmon process-name filter.
@@ -552,19 +662,37 @@ function Get-MsixCompatibilityReport {
     Write-MsixLog -Level Info -Message "Static analysis: $PackagePath"
     $static = Get-MsixStaticAnalysis -PackagePath $PackagePath
 
+    # What shows that a folder on the PC belongs to the app: its name, that of its
+    # publisher, and those of the folders in the package. That does not have to be
+    # the same folder: installers often make C:\ProgramData\App without files, and a
+    # package cannot hold an empty folder. The name can have a version behind it.
+    $names = $programs = @()
+    if ($TraceLogPath -or $PmlPath) {
+        $files      = @(_MsixGetPackagePayloadPath -PackagePath $PackagePath)
+        $programs   = @($files -match '\.exe$' | ForEach-Object { $_.Split('\')[-1] })
+        $properties = (Get-MsixManifest -Path $PackagePath).Package.Properties
+        $names      = @($properties.DisplayName, $properties.PublisherDisplayName) +
+                      @($files | ForEach-Object { if ($_ -match '^VFS\\[^\\]+\\([^\\]+)\\') { $matches[1] } } | Sort-Object -Unique)
+    }
+
     # ── Dynamic: trace fixup output (DebugView log) ──
     $traceFindings = @()
     if ($TraceLogPath) {
         Write-MsixLog -Level Info -Message "Trace analysis: $TraceLogPath"
-        $traceFindings = @(Get-MsixTraceFailure -Path $TraceLogPath | ConvertFrom-MsixTraceToFinding)
+        $traceFindings = @(Get-MsixTraceFailure -Path $TraceLogPath | ConvertFrom-MsixTraceToFinding -AppName $names)
     }
 
     $dynamic = @()
     if ($PmlPath) {
         Write-MsixLog -Level Info -Message "Dynamic analysis: $PmlPath"
         $failures = Get-MsixProcMonFailure -PmlPath $PmlPath -ProcessName $ProcessName
+        $skipped  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($f in $failures) {
-            foreach ($map in $script:FailurePatternMap) {
+            $write = _MsixGetOutsideWrite -Call "$($f.Operation) $($f.Detail)" -Path $f.Path -Result $f.Result -AppName $names `
+                -AnyProgram:(-not $ProcessName -and $f.'Process Name' -notin $programs) -Skipped $skipped
+            if ($false -eq $write) { continue }
+            $maps  = if ($write) { @{ Pattern = '.'; Fixup = 'FileRedirectionFixup'; Reason = $write.Advice } } else { $script:FailurePatternMap }
+            foreach ($map in $maps) {
                 $combined = "$($f.Result) $($f.Path) $($f.Detail)"
                 if ($combined -match $map.Pattern) {
                     $dynamic += [pscustomobject]@{
@@ -579,6 +707,7 @@ function Get-MsixCompatibilityReport {
                 }
             }
         }
+        _MsixWriteSkippedFolder -Folder $skipped
     }
 
     $allFindings = @($static) + @($dynamic) + @($traceFindings)
@@ -600,12 +729,10 @@ function Get-MsixCompatibilityReport {
                 # PSF needs the folder: where the write was denied, or what the
                 # recommendation names. All files in it, as the app may write more
                 # than the trace shows.
-                $base   = _MsixGetOwnFolderWrite -Finding $f
-                $needed = if ($null -ne $base) { -not $hasIlv } else { $f.Recommendation -match "-Base '([^']+)'" }
-                if ($needed) {
-                    if ($null -eq $base) { $base = $matches[1] }
-                    $suggested += New-MsixPsfFileRedirectionConfig -Base $base -Patterns '.*'
-                }
+                $base = _MsixGetOwnFolderWrite -Finding $f
+                if ($null -eq $base) { $base = _MsixGetNamedBase -Recommendation $f.Recommendation }
+                elseif ($hasIlv)     { $base = $null }
+                if ($null -ne $base) { $suggested += New-MsixPsfFileRedirectionConfig -Base $base -Patterns '.*' }
             }
             'RegLegacyFixups' {
                 $suggested += New-MsixPsfRegLegacyConfig -Hive HKLM -Access Full2MaxAllowed -Patterns 'SOFTWARE\*'

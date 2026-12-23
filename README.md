@@ -197,6 +197,10 @@ $report = Invoke-MsixInvestigation -PackagePath app.msix -WithProcMon `
     -DurationSeconds 30 -ProcessName 'app.exe'
 ```
 
+The report then also names the folders outside the package where the app could not
+write, such as `C:\ProgramData\Contoso`. No manifest setting helps there, so
+auto-remediation adds PSF FileRedirection for them.
+
 ### One-call auto-remediation
 
 `Invoke-MsixAutoFixFromAnalysis` connects investigation to remediation — it
@@ -394,7 +398,7 @@ Alternatives to PSF for symptoms the modern manifest schema handles natively
 |---|---|---|---|
 | `Set-MsixInstalledLocationVirtualization` | uap10 | 19041 | PSF FileRedirection, for an app that writes in its own folder |
 | `Set-MsixFileSystemWriteVirtualization` | desktop6 | 19041 | nothing: the app uses the user's real AppData instead of its private copy |
-| `Set-MsixRegistryWriteVirtualization` | desktop6 | 19041 | nothing: the app uses the user's real HKCU instead of its private copy |
+| `Set-MsixRegistryWriteVirtualization` | desktop6 | 19041 | nothing: the app uses the user's real HKCU instead of its private copy, with `-ExcludedKeys` only for those keys (Windows 11) |
 | `Add-MsixLoaderSearchPathOverride` | uap6 | 17134 | DynamicLibraryFixup |
 | `Add-MsixFirewallRule` | desktop2 | 15063 | post-install netsh |
 | `Add-MsixStartupTask` | uap5 | 15063 | HKLM/HKCU `\Run` keys |

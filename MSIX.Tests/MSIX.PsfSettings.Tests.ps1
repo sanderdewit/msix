@@ -47,6 +47,32 @@ Describe 'Settings in the form PSF reads' -Tag 'Builders' {
         Get-ConfigText (& $Fixup) | Should -BeExactly $Expected
     }
 
+    It 'writes the known folder <Base> as <Expected>' -ForEach @(
+        # PSF has a form for known folders too, but in v2026.07.01 such a rule
+        # does nothing (measured). It does compare the folder under VFS.
+        @{ Base = 'Documents';                Expected = 'VFS/Personal' }
+        @{ Base = 'Documents\Contoso\Out';    Expected = 'VFS/Personal/Contoso/Out' }
+        @{ Base = 'Desktop/Contoso/';         Expected = 'VFS/ThisPCDesktopFolder/Contoso' }
+        @{ Base = '/ProgramData/Contoso';     Expected = 'VFS/Common AppData/Contoso' }
+        @{ Base = 'LocalAppData/Contoso';     Expected = 'VFS/Local AppData/Contoso' }
+        @{ Base = 'RoamingAppData/Contoso';   Expected = 'VFS/AppData/Contoso' }
+        @{ Base = 'programfilesx64/Contoso';  Expected = 'VFS/ProgramFilesX64/Contoso' }
+        @{ Base = 'Common AppData/Contoso';   Expected = 'VFS/Common AppData/Contoso' }
+        @{ Base = 'thispcdesktopfolder/App';  Expected = 'VFS/ThisPCDesktopFolder/App' }
+        @{ Base = 'AppVPackageDrive/App';     Expected = 'VFS/AppVPackageDrive/App' }
+    ) {
+        $fixups = (New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*'),
+                  (New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative -Base $Base -Patterns '.*\.csv', '.*\.txt')
+        $paths = (Get-ConfigText $fixups | ConvertFrom-Json).redirectedPaths
+        $paths.PSObject.Properties.Name  | Should -Be 'packageRelative'
+        $paths.packageRelative.base      | Should -BeExactly @('logs', $Expected)
+        $paths.packageRelative[1].patterns | Should -Be '.*\.csv', '.*\.txt'
+    }
+
+    It 'refuses the known folder <Base>' -ForEach @(@{ Base = 'Pictures/Contoso' }, @{ Base = 'UserProgramFiles/App' }, @{ Base = '' }, @{ Base = 'C:/Contoso' }) {
+        { New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative -Base $Base -Patterns '.*' } | Should -Throw '*Documents, Desktop, ProgramData*name that PSF has*'
+    }
+
     It 'makes an expression of the key path <Pattern>' -ForEach @(
         @{ Pattern = 'SOFTWARE\App\*';           Yes = 'Software\App', 'SOFTWARE\App\Sub\Key';  No = 'SOFTWARE', 'SOFTWARE\App2', 'SOFTWARE\Other\App' }
         @{ Pattern = 'SOFTWARE\*';               Yes = 'SOFTWARE', 'SOFTWARE\Any\Key';          No = 'SOFTWARE2', 'SYSTEM' }
@@ -85,6 +111,7 @@ Describe 'Settings in the form PSF reads' -Tag 'Builders' {
 
     It 'warns about <Name>' -ForEach @(
         @{ Name = 'an access PSF does not know'; Fixup = { New-MsixPsfRegLegacyConfig -Hive HKLM -Access NotAllowed -Patterns 'SOFTWARE\App' }; Message = "does not know the RegLegacyFixups access 'NotAllowed'" }
+        @{ Name = 'a known folder in an old package that PSF does not have'; Fixup = { @{ dll = 'FileRedirectionFixup.dll'; config = @{ redirectedPaths = @{ knownFolderRelative = @(@{ base = 'Pictures'; patterns = @('.*') }) } } } }; Message = "does not know the folder 'Pictures'" }
         @{ Name = 'a rule that covers more than it says'; Fixup = { New-MsixPsfRegLegacyConfig -Type Hklm2Hkcu -Hive HKLM -Patterns 'SOFTWARE\App\*' }; Message = 'every key under HKLM' }
     ) {
         $fixups = @(& $Fixup)
@@ -154,22 +181,25 @@ Describe 'A package with settings that PSF could not read' -Tag 'Integration' {
     BeforeEach { if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx is not available' } }
 
     It 'gets them corrected when PSF is touched again, and says so' {
-        # As module versions before 0.75.7 wrote it.
+        # As module versions before 0.75.7 wrote it; the last one up to 0.75.8.
         $old = '{"applications":[{"id":"A","executable":"App/a.exe"}],"processes":[{"executable":"a","fixups":[' +
                '{"dll":"EnvVarFixup.dll","config":{"envVars":{"ONE":"1","TWO":"2"}}},' +
-               '{"dll":"RegLegacyFixups.dll","config":{"type":"ModifyKeyAccess","remediation":[{"hive":"HKLM","patterns":["SOFTWARE\\*"],"access":"Full2RW"}]}}]}]}'
+               '{"dll":"RegLegacyFixups.dll","config":{"type":"ModifyKeyAccess","remediation":[{"hive":"HKLM","patterns":["SOFTWARE\\*"],"access":"Full2RW"}]}},' +
+               '{"dll":"FileRedirectionFixup.dll","config":{"redirectedPaths":{"knownFolderRelative":[{"base":"Documents/App","patterns":[".*"]}]}}}]}]}'
         $p = New-TestPackage -Name 'old-settings' -App @{ Id = 'A'; Exe = 'App\PsfLauncher64.exe' } -File @(
             @{ Path = 'App\a.exe'; Bytes = (New-TestExe) }, @{ Path = 'App\config.json'; Content = $old }, @{ Path = 'App\PsfRuntime64.dll'; Content = 'x' })
 
         $log = Add-TestPsf -Path $p -Fixups (New-MsixPsfEnvVarConfig -Variables @{ TWO = 'new' }) 6>&1 | Out-String -Width 4096
         $log | Should -Match "\[Warning\] The settings of EnvVarFixup\.dll for 'a' were in a form that PSF does not read"
         $log | Should -Match "\[Warning\] The settings of RegLegacyFixups\.dll for 'a' were in a form that PSF does not read"
+        $log | Should -Match "\[Warning\] The settings of FileRedirectionFixup\.dll for 'a' were in a form that PSF does not read"
 
         $r = Read-TestPackage -Path $p
-        $variables, $registry = $r.Config.processes[0].fixups
+        $variables, $registry, $files = $r.Config.processes[0].fixups
         @($variables.config.envVars | ForEach-Object { "$($_.name)=$($_.value)" }) | Should -Be 'ONE=1', 'TWO=new'
         $registry.config[0].remediation[0].type        | Should -Be 'ModifyKeyAccess'
         $registry.config[0].remediation[0].patterns[0] | Should -BeExactly 'SOFTWARE(\\.*)?'
+        $files.config.redirectedPaths.packageRelative[0].base | Should -Be 'VFS/Personal/App'
 
         # Once is enough.
         $again = Add-TestPsf -Path $p 6>&1 | Out-String -Width 4096

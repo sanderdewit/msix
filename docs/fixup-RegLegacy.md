@@ -8,9 +8,11 @@ access masks on keys the OS would otherwise mark write-only-via-redirect.
 ## When to use
 
 - App opens an HKLM key with `KEY_ALL_ACCESS` and crashes/exits immediately.
-- App enumerates keys under `HKEY_LOCAL_MACHINE\SOFTWARE\Vendor\…` and fails
-  because the redirect doesn't surface those keys.
-- App requires `RegOpenKey` to succeed even when the redirected hive is empty.
+- App stops because it may not delete a key.
+
+Both show as `ACCESS DENIED` in a trace. The fixup does nothing for a key that is
+not there (`NAME NOT FOUND`): PSF adds no keys. Apps look for many keys that do not
+exist, and most of them go on without.
 
 ## Supported types
 

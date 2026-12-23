@@ -196,7 +196,19 @@ still fails with error 5 (access denied). It is about AppData only.
 
 An app that writes to `C:\Program Files\<App>` or `C:\ProgramData\<App>` instead
 of to the folder it runs from needs PSF FileRedirection. See
-`docs/fixup-FileRedirection.md`.
+`docs/fixup-FileRedirection.md`. AutoFix adds the rule when a trace shows the
+write that failed:
+
+```powershell
+'CreateFileW: C:\ProgramData\App\app.log -> ACCESS_DENIED' | Set-Content 'C:\lab\trace.log'
+$report = Invoke-MsixInvestigation -PackagePath 'C:\lab\App.msix' -TraceLogPath 'C:\lab\trace.log'
+Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath 'C:\lab\App-folder.msix'
+```
+
+- The report names `C:\ProgramData\App`.
+- `config.json` has a rule with the base `VFS/Common AppData/App/`.
+- The installed app can write there. Its files are in
+  `%LOCALAPPDATA%\Packages\<PFID>\LocalCache\Local\Microsoft\WritablePackageRoot\VFS\Common AppData\App\`.
 
 ---
 
@@ -218,6 +230,19 @@ private hive of the package
 (`%LOCALAPPDATA%\Packages\<PFID>\SystemAppData\Helium\User.dat`).
 
 Then install `App-reg.msix` and do the same. The key is now visible in regedit.
+
+For one key only, on Windows 11:
+
+```powershell
+Set-MsixRegistryWriteVirtualization `
+    -PackagePath  'C:\lab\App.msix' `
+    -ExcludedKeys 'HKEY_CURRENT_USER\SOFTWARE\App' `
+    -OutputPath   'C:\lab\App-key.msix'
+```
+
+`HKEY_CURRENT_USER\SOFTWARE\App` is visible in regedit now, and any other key that
+the app writes is not. `MaxVersionTested` is at least 10.0.20348.0: Windows ignores
+the list in a package for an older version, and every key is visible then.
 
 The setting changes nothing under HKLM. A key that the package itself holds
 stays read-only (error 5), and other keys need the rights they always need.

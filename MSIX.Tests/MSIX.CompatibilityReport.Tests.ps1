@@ -68,6 +68,90 @@ Describe 'Get-MsixCompatibilityReport suggestions' -Tag 'Integration' {
         $r.SuggestedFixups[0].config.redirectedPaths.packageRelative[0].base | Should -Be 'App/'
     }
 
+    It 'suggests nothing for a registry key that the app only looks for' {
+        $log = Join-Path $script:Work 'key.log'
+        Set-Content -LiteralPath $log -Encoding UTF8 -Value '[00:00:01.234 8472:A1B] RegOpenKeyExW: HKLM\SOFTWARE\Foo -> NAME_NOT_FOUND'
+        $r = Get-MsixCompatibilityReport -PackagePath $script:App -TraceLogPath $log 6>$null
+        @($r.Findings).Category | Should -Not -Contain 'RegLegacyFixups'
+        @($r.SuggestedFixups)   | Should -BeNullOrEmpty
+    }
+
+    It 'a failed write outside the package (<Path>, <Result>): PSF for that folder, also in the printed commands' -ForEach @(
+        @{ Path = 'C:\Program Files\App\log.txt';   Result = 'ACCESS_DENIED';  Folder = 'C:\Program Files\App';   Base = 'VFS/ProgramFilesX64/App/' }
+        @{ Path = 'C:\Program Files\App\log.txt';   Result = 'PATH_NOT_FOUND'; Folder = 'C:\Program Files\App';   Base = 'VFS/ProgramFilesX64/App/' }
+        @{ Path = 'C:\ProgramData\Tom''s\log.txt';  Result = 'ACCESS_DENIED';  Folder = 'C:\ProgramData\Tom''s';  Base = 'VFS/Common AppData/Tom''s/' }
+    ) {
+        $log = Join-Path $script:Work 'outside.log'
+        Set-Content -LiteralPath $log -Encoding UTF8 -Value "[00:00:01.234 8472:A1B] CreateFileW: $Path -> $Result"
+        $r = Get-MsixCompatibilityReport -PackagePath $script:App -TraceLogPath $log 6>$null
+        $f = @($r.Findings | Where-Object Category -eq 'FileRedirectionFixup')
+        $f.Count                        | Should -Be 1
+        $f[0].Recommendation            | Should -Match ([regex]::Escape($Folder))
+        @($r.SuggestedManifestFixes)    | Should -BeNullOrEmpty -Because 'no manifest setting helps there'
+        @($r.SuggestedFixups).Count     | Should -Be 1
+        $r.SuggestedFixups[0].config.redirectedPaths.packageRelative[0].base     | Should -Be $Base
+        $r.SuggestedFixups[0].config.redirectedPaths.packageRelative[0].patterns | Should -Be @('.*')
+        $r.RecommendedCommands -join "`n" | Should -Match ([regex]::Escape("-Base '$($Base.Replace("'", "''"))' -Patterns"))
+    }
+
+    It 'a path that is not there: only a failed write in a folder with a name from the package' {
+        # The installer made C:\ProgramData\My App without files, and a package
+        # cannot hold an empty folder. It does hold the folder of the program.
+        $app = (New-MsixTestFixture -OutputPath (Join-Path $script:Work 'folders.msix') -Files @(
+            @{ Path = 'VFS\ProgramFilesX86\My App\data\text.xml'; Content = 'x' })).PackagePath
+        $log = Join-Path $script:Work 'folders.log'
+        # The same file name in both: the first must not hide the second.
+        Set-Content -LiteralPath $log -Encoding UTF8 -Value @(
+            '[00:00:01.234 8472:A1B] CreateFileW: C:\ProgramData\Other\app.log -> PATH_NOT_FOUND'
+            '[00:00:01.234 8472:A1B] CreateFileW: C:\ProgramData\My App\app.log -> PATH_NOT_FOUND')
+        $all = Get-MsixCompatibilityReport -PackagePath $app -TraceLogPath $log 6>&1
+        $r, $said = $all.Where({ $_ -isnot [Management.Automation.InformationRecord] }, 'Split')
+        $said -join "`n" | Should -Match 'belong to the app: C:\\ProgramData\\Other\.' -Because 'the report must not leave out a folder in silence'
+        @($r.Findings | Where-Object Category -eq 'FileRedirectionFixup').Symptom | Should -Be @("CreateFileW on 'C:\ProgramData\My App\app.log' returned PATH_NOT_FOUND")
+        @($r.SuggestedFixups | ForEach-Object { $_.config.redirectedPaths.packageRelative[0].base }) | Should -Be @('VFS/Common AppData/My App/')
+    }
+
+    It 'a path that is not there: also in a folder with the name of the app or its publisher' {
+        # The MSIX Packaging Tool puts the files in the root of the package when it
+        # knows the install location. No folder in the package has the name then.
+        $app = (New-MsixTestFixture -OutputPath (Join-Path $script:Work 'root.msix') -Name 'Suite-12.1').PackagePath
+        $log = Join-Path $script:Work 'root.log'
+        Set-Content -LiteralPath $log -Encoding UTF8 -Value @(foreach ($folder in 'Program Files\Suite', 'ProgramData\Integration Test', 'Program Files\Java', 'Program Files\Su') {
+            "[00:00:01.234 8472:A1B] CreateFileW: C:\$folder\app.log -> PATH_NOT_FOUND" })
+        $r = Get-MsixCompatibilityReport -PackagePath $app -TraceLogPath $log 6>$null
+        @($r.SuggestedFixups | ForEach-Object { $_.config.redirectedPaths.packageRelative[0].base }) | Should -Be @('VFS/ProgramFilesX64/Suite/', 'VFS/Common AppData/Integration Test/')
+    }
+
+    It 'a Process Monitor capture gives the same' {
+        Mock -ModuleName MSIX Get-MsixProcMonFailure {
+            $write  = 'Desired Access: Generic Write, Read Attributes, Disposition: OverwriteIf, Options: Synchronous IO Non-Alert, Non-Directory File'
+            $folder = 'Desired Access: Read Data/List Directory, Synchronize, Disposition: Create, Options: Directory, Synchronous IO Non-Alert'
+            $look   = 'Desired Access: Generic Read, Disposition: Open, Options: Synchronous IO Non-Alert, Non-Directory File, Attributes: n/a, ShareMode: Read, Write'
+            $list   = 'Desired Access: Read Data/List Directory, Synchronize, Disposition: Open, Options: Directory, Synchronous IO Non-Alert'
+            $change = 'Desired Access: Generic Read/Write, Disposition: Open, Options: Synchronous IO Non-Alert, Non-Directory File'
+            foreach ($row in @('C:\ProgramData\App\log.txt', 'ACCESS DENIED', $write), @('C:\ProgramData\App\new.txt', 'ACCESS DENIED', $write),
+                             @('C:\Program Files\App\log.txt', 'PATH NOT FOUND', $write), @('C:\Program Files\Made', 'ACCESS DENIED', $folder),
+                             # A file of the package that the app changes.
+                             @('C:\Program Files\Common Files\App\data.mdb', 'PATH NOT FOUND', $change),
+                             # No problem that PSF solves: reads, a folder of another program, no folder, the app's own folder.
+                             @('C:\Program Files (x86)\App\x.ini', 'PATH NOT FOUND', $look), @('C:\ProgramData\Vendor\x.ini', 'ACCESS DENIED', $look), @('C:\ProgramData\Application Data', 'ACCESS DENIED', $list),
+                             @('C:\Program Files\Vendor\x.ini', 'ACCESS DENIED', $look),
+                             @('C:\ProgramData\Other\x.ini', 'PATH NOT FOUND', $write), @('C:\ProgramData\x.ini', 'ACCESS DENIED', $write), @("$script:Own\VFS\x\y.ini", 'PATH NOT FOUND', $write)) {
+                [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile'; Path = $row[0]; Result = $row[1]; Detail = $row[2] }
+            }
+            # A capture has the rows of every program on the PC.
+            foreach ($folder in 'ProgramData', 'Program Files') {
+                [pscustomobject]@{ 'Process Name' = 'updater.exe'; Operation = 'CreateFile'; Path = "C:\$folder\Updater\x.log"; Result = 'ACCESS DENIED'; Detail = $write }
+            }
+        }
+        $expected = 'VFS/Common AppData/App/', 'VFS/ProgramFilesX64/App/', 'VFS/ProgramFilesX64/Made/', 'VFS/ProgramFilesCommonX64/App/'
+        $r = Get-MsixCompatibilityReport -PackagePath $script:App -PmlPath 'C:\nope.pml' 6>$null
+        @($r.Findings | Where-Object Category -eq 'FileRedirectionFixup').Count | Should -Be 5
+        @($r.SuggestedFixups | ForEach-Object { $_.config.redirectedPaths.packageRelative[0].base }) | Should -Be $expected
+        $r = Get-MsixCompatibilityReport -PackagePath $script:App -PmlPath 'C:\nope.pml' -ProcessName 'updater' 6>$null
+        @($r.SuggestedFixups | ForEach-Object { $_.config.redirectedPaths.packageRelative[0].base }) | Should -Be ($expected + 'VFS/Common AppData/Updater/' + 'VFS/ProgramFilesX64/Updater/') -Because 'the caller chose the program'
+    }
+
     It 'files that look writable: the finding names the setting and the PSF folder (<Exe>)' -ForEach @(
         @{ Exe = 'VFS\ProgramFilesX64\App\app.exe'; Log = 'VFS\ProgramFilesX64\App\app.log'; Base = 'VFS/ProgramFilesX64/App/' }
         @{ Exe = 'app.exe';                          Log = 'app.log';                          Base = '' }

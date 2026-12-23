@@ -161,6 +161,7 @@ RemediationApproach:
 '@
         $recipe = Import-MsixAccelerator -Path $file
         @($recipe.SuggestedFixups).dll      | Should -Be 'FileRedirectionFixup.dll', 'RegLegacyFixups.dll', 'EnvVarFixup.dll'
+        @($recipe.SuggestedFixups | ForEach-Object { $_['process'] }) | Should -Be 'a', 'a', 'a'
         @($recipe.AppOptions).Count         | Should -Be 1
         $fixups = [hashtable[]]$recipe.SuggestedFixups
         $config = New-MsixPsfConfig -Manifest $script:Manifest -Fixups $fixups | ConvertFrom-Json
@@ -174,6 +175,64 @@ RemediationApproach:
         $variables.config.envVars[0].name        | Should -Be 'APP_MODE'
         $variables.config.envVars[0].value       | Should -BeOfType ([string])
         $variables.config.envVars[0].useregistry | Should -BeOfType ([string])
+    }
+}
+
+Describe 'Fixups for one program' -Tag 'Builders' {
+    # PSF gives a program the fixups of the first expression in processes[] that matches its name.
+
+    BeforeAll {
+        function Get-ProcessList {
+            # 'expression: fixups' for every entry of processes[], in order.
+            param([hashtable[]]$Fixups)
+            $config = New-MsixPsfConfig -Manifest $script:Manifest -Fixups $Fixups 6>$null | ConvertFrom-Json
+            foreach ($entry in $config.processes) { "$($entry.executable): $(@($entry.fixups | ForEach-Object { $_.dll }) -join ' ')".TrimEnd() }
+        }
+    }
+
+    It '<Name>' -ForEach @(
+        @{ Name = 'a fixup without a process is for the app only'
+           Fixups = @{ dll = 'One.dll' }, @{ dll = 'Two.dll'; process = 'helper' }
+           Expected = 'a: One.dll', 'helper: Two.dll' }
+        @{ Name = 'the app also gets the fixups of an expression that matches it'
+           Fixups = @{ dll = 'One.dll' }, @{ dll = 'Two.dll'; process = 'a|helper' }
+           Expected = 'a: One.dll Two.dll', 'a|helper: Two.dll' }
+        @{ Name = 'the first expression that matches counts, and the others do not add to it'
+           Fixups = @{ dll = 'One.dll'; process = 'a.*' }, @{ dll = 'Two.dll'; process = '.*' }, @{ dll = 'Three.dll'; process = 'a.*' }
+           Expected = 'a: One.dll Three.dll', 'a.*: One.dll Three.dll', '.*: Two.dll' }
+        @{ Name = 'a process without a DLL gets no fixups'
+           Fixups = @{ process = 'updater' }, @{ dll = 'One.dll'; process = '.*' }
+           Expected = 'a: One.dll', 'updater:', '.*: One.dll' }
+    ) {
+        Get-ProcessList -Fixups $Fixups | Should -Be $Expected
+    }
+
+    It 'the recipe of an accelerator keeps the fixups of each program apart' {
+        # They all went to the app, also those of another program.
+        $file = Join-Path -Path $script:Dir -ChildPath 'programs.yaml'
+        Set-Content -LiteralPath $file -Value @'
+PackageName: App
+RemediationApproach:
+  - SequenceNumber: 1
+    Issue:
+      Description: The helper writes next to the program
+    Fix:
+      FixType: PSF
+      FixDetails:
+        PSFConfig:
+          applications:
+            - id: A
+              executable: App/a.exe
+          processes:
+            - executable: a
+              fixups:
+                - dll: One.dll
+            - executable: updater
+            - executable: .*
+              fixups:
+                - dll: Two.dll
+'@
+        Get-ProcessList -Fixups ([hashtable[]](Import-MsixAccelerator -Path $file).SuggestedFixups) | Should -Be 'a: One.dll', 'updater:', '.*: Two.dll'
     }
 }
 

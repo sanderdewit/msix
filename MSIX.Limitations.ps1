@@ -103,11 +103,11 @@ $script:MsixLimitations = @(
     },
     @{
         Id          = 'com-discovery'
-        Title       = 'External processes may not see in-package COM servers'
+        Title       = 'Programs outside the package cannot load its COM classes'
         Source      = 'mixed'
         Severity    = 'medium'
-        Description = 'COM servers registered via the package manifest are visible inside the container, but classic out-of-process discovery from non-packaged callers can fail without explicit OutOfProcessServer + RuntimeBehavior tuning.'
-        Workaround  = 'Use windows.comServer extension with appropriate OutOfProcessServer config; expose only intended classes.'
+        Description = 'A COM class from a DLL in the package works for the programs in the package. Another program gets "access denied" (0x80070005), also when the manifest declares the class: Windows does not let it load a DLL from the package.'
+        Workaround  = 'Give the class a server that runs in a process of its own (com:SurrogateServer or com:ExeServer), and declare only the classes that others need. For Explorer: Add-MsixLegacyContextMenu and Add-MsixShellHandlerExtension.'
     },
     @{
         Id          = 'no-windows-services-deps'

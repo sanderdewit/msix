@@ -67,6 +67,46 @@ Describe 'Help contract: comment-based help parses for every exported function' 
         $missing | Should -BeNullOrEmpty -Because "these functions have no .EXAMPLE (add one, or grandfather deliberately): $($missing -join ', ')"
     }
 
+    It 'every command in <Name> exists and has the parameters that are used' -ForEach @(
+        @{ Name = 'the examples of the help' }
+        @{ Name = 'README.md' }, @{ Name = 'EXAMPLES.md' }, @{ Name = 'TEST-PLAN.md' }, @{ Name = 'docs\*.md' }
+    ) {
+        $module = Get-Module MSIX
+        $common = [System.Management.Automation.PSCmdlet]::CommonParameters + [System.Management.Automation.PSCmdlet]::OptionalCommonParameters
+        $texts = if ($Name -like '*.md') {
+            foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot "..\$Name")) {
+                # Every ```powershell block, with empty lines before it to keep the line numbers right.
+                $text = [IO.File]::ReadAllText($file.FullName)
+                foreach ($m in [regex]::Matches($text, '(?ms)^[ \t]*```(?:powershell|pwsh|ps1)\b[^\n]*\n(.*?)^[ \t]*```')) {
+                    @{ Where = $file.Name; Text = "`n" * ($text.Substring(0, $m.Groups[1].Index).Split("`n").Count - 1) + $m.Groups[1].Value }
+                }
+            }
+        } else {
+            foreach ($function in $module.ExportedFunctions.Values) {
+                $help = $function.ScriptBlock.Ast.GetHelpContent()
+                foreach ($example in $help.Examples) { @{ Where = "the help of $($function.Name)"; Text = $example } }
+            }
+        }
+        @($texts).Count | Should -BeGreaterThan 0
+
+        $wrong = foreach ($t in $texts) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($t.Text, [ref]$null, [ref]$null)
+            foreach ($command in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                $called = $command.GetCommandName()
+                if ($called -notmatch '^[A-Za-z]+-Msix\w+$') { continue }
+                $line = if ($Name -like '*.md') { ":$($command.Extent.StartLineNumber)" }
+                $found = $module.ExportedCommands[$called]
+                if ($found -is [System.Management.Automation.AliasInfo]) { $found = $found.ResolvedCommand }
+                if (-not $found) { "$($t.Where)$($line): there is no $called"; continue }
+                foreach ($parameter in $command.CommandElements) {
+                    if ($parameter -isnot [System.Management.Automation.Language.CommandParameterAst] -or $parameter.ParameterName -in $common) { continue }
+                    try { $null = $found.ResolveParameter($parameter.ParameterName) } catch { "$($t.Where)$($line): $called has no -$($parameter.ParameterName)" }
+                }
+            }
+        }
+        $wrong | Should -BeNullOrEmpty
+    }
+
     It 'has no stale no-example allowlist entries (the debt list only shrinks)' {
         $stale = @($script:KnownNoExample | Where-Object {
             ($script:HelpMap.ContainsKey($_)) -and (Test-MsixHelpHasExample -Name $_)

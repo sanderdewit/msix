@@ -26,9 +26,9 @@
 #       Name        = 'Notepad++'
 #       Description = 'Sparse shell merge + write virtualisation exclusions'
 #       Match       = @{
-#           IdentityName     = '^Notepad\+\+$|^Notepad$'      # regex
-#           ExecutableLeaf   = '^notepad\+\+\.exe$'           # regex (optional)
-#           PublisherSubject = 'Notepad\+\+ Team'             # regex (optional)
+#           ExecutableLeaf = '^notepad\+\+\.exe$'             # regex
+#           # Also possible, for a package from one source: IdentityName and
+#           # PublisherSubject. Whoever repackages an app chooses both.
 #       }
 #       Steps = @(
 #           @{ Cmdlet = 'Import-MsixSparseShellExtension'; Args = @{ NestedPackagePath = 'VFS\ProgramFilesX64\Notepad++\contextMenu\NppShell.msix' } }

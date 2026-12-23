@@ -55,9 +55,11 @@ Describe 'Get-MsixProcMonFailure' -Tag 'Trace' {
                 '"Process Name","PID","Operation","Path","Result"'
                 '"app.exe","10","CreateFile","C:\App\a.log","ACCESS DENIED"'
                 '"app.exe","10","CreateFile","C:\App\a.txt","SUCCESS"'
-                '"other.exe","11","CreateFile","C:\App\b.log","ACCESS DENIED"')
+                '"other.exe","11","CreateFile","C:\App\b.log","ACCESS DENIED"'
+                '"system","4","CreateFile","C:\App\c.log","ACCESS DENIED"')
         }
-        @(Get-MsixProcMonFailure -PmlPath $pml 6>$null).Path                  | Should -Be 'C:\App\a.log', 'C:\App\b.log'
-        @(Get-MsixProcMonFailure -PmlPath $pml -ProcessName app 6>$null).Path | Should -Be 'C:\App\a.log'
+        @(Get-MsixProcMonFailure -PmlPath $pml 6>$null).Path                                 | Should -Be 'C:\App\a.log', 'C:\App\b.log', 'C:\App\c.log'
+        @(Get-MsixProcMonFailure -PmlPath $pml -ProcessName app 6>$null).Path                | Should -Be 'C:\App\a.log'
+        @(Get-MsixProcMonFailure -PmlPath $pml -ProcessName app.exe, other.exe 6>$null).Path | Should -Be 'C:\App\a.log', 'C:\App\b.log'
     }
 }

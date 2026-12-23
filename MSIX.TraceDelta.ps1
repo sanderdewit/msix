@@ -22,7 +22,7 @@
 function _MsixLoadTraceFailureRows {
     param(
         [Parameter(Mandatory)] [string]$Path,
-        [string]$ProcessName
+        [string[]]$ProcessName
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -59,7 +59,7 @@ function _MsixLoadTraceFailureRows {
         # TraceFixup text log (.log / .txt). Its lines name no process, so
         # there is nothing to filter: dropping rows here would hide failures.
         if ($ProcessName) {
-            Write-MsixLog -Level Warning -Message "TraceDelta: '$Path' holds no process names, so -ProcessName '$ProcessName' is not applied to it."
+            Write-MsixLog -Level Warning -Message "TraceDelta: '$Path' holds no process names, so -ProcessName '$($ProcessName -join ', ')' is not applied to it."
         }
         return @(Get-MsixTraceFailure -Path $Path)
     }
@@ -190,7 +190,7 @@ function Compare-MsixTrace {
 
         The match key for "same failure" is (Operation × Path × Result). Two
         rows that share all three are treated as the same failure regardless of
-        which PID/TID emitted them.
+        which PID/TID emitted them. Upper and lower case make no difference.
 
         In a ProcMon capture, reading a file and writing it are two failures.
 
@@ -205,8 +205,9 @@ function Compare-MsixTrace {
         Path to the after-fix trace (.log, .txt, or .pml).
 
     .PARAMETER ProcessName
-        Optional: restrict PML captures to rows from processes whose name
-        matches this string (partial match, forwarded to Get-MsixProcMonFailure).
+        Optional: restrict PML captures to the rows of these processes. A part of
+        the name is enough. Process Monitor records the whole PC, so without this
+        the result also has the failures of other programs.
         No effect on .log/.txt traces.
 
     .PARAMETER IncludeCategory
@@ -249,7 +250,7 @@ function Compare-MsixTrace {
     param(
         [Parameter(Mandatory)] [string]$Baseline,
         [Parameter(Mandatory)] [string]$Candidate,
-        [string]$ProcessName,
+        [string[]]$ProcessName,
         [string[]]$IncludeCategory,
         [ValidateSet('Error', 'Warning', 'Info')] [string]$MinSeverity = 'Info',
         [switch]$Sarif
@@ -263,9 +264,11 @@ function Compare-MsixTrace {
 
     Write-MsixLog -Level Info -Message ("TraceDelta: baseline={0} rows  candidate={1} rows" -f $baseRows.Count, $candRows.Count)
 
-    # Build lookup sets by match key.
-    $baseKeySet = [System.Collections.Generic.HashSet[string]]::new()
-    $candKeySet = [System.Collections.Generic.HashSet[string]]::new()
+    # Build lookup sets by match key. Without upper and lower case, like Windows:
+    # one program writes the same path differently from one run to the next.
+    $ignoreCase = [System.StringComparer]::OrdinalIgnoreCase
+    $baseKeySet = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+    $candKeySet = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
 
     foreach ($r in $baseRows) { $baseKeySet.Add((_MsixTraceRowKey -Row $r)) | Out-Null }
     foreach ($r in $candRows) { $candKeySet.Add((_MsixTraceRowKey -Row $r)) | Out-Null }

@@ -585,12 +585,20 @@ function _MsixRegPathToVfsRelative {
     return _MsixAbsoluteToVfsRelativeDirect -AbsPath $value -WorkspacePath $WorkspacePath
 }
 
+# Where Registry.dat can hold COM classes. A 64-bit program in the package looks
+# in the first key, a 32-bit program in the second (in an x86 package also in the
+# first). On a PC the third is another name for the second, but not in a package:
+# no program looks there. A class in a key where the program does not look works
+# only when the manifest declares it.
+$script:MsixClsidBranches = @(
+    'REGISTRY\MACHINE\SOFTWARE\Classes\CLSID'
+    'REGISTRY\MACHINE\SOFTWARE\Classes\WOW6432Node\CLSID'
+    'REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Classes\CLSID'
+)
+
 function _MsixGetClsidInProcServerPath {
     param([IntPtr]$Hive, [string]$Clsid)
-    foreach ($prefix in @(
-        'REGISTRY\MACHINE\SOFTWARE\Classes\CLSID',
-        'REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Classes\CLSID'
-    )) {
+    foreach ($prefix in $script:MsixClsidBranches) {
         $v = _MsixOfflineGetValue -Parent $Hive -SubKey "$prefix\$Clsid\InProcServer32" -Name ''
         if ($v) { return $v }
     }
@@ -1028,8 +1036,7 @@ function Get-MsixComServerEntry {
     <#
     .SYNOPSIS
         Scans the package's Registry.dat for COM server registrations
-        (CLSID\*\InProcServer32 and CLSID\*\LocalServer32) that may need to be
-        declared in the manifest via com:Extension (windows.comServer).
+        (CLSID\*\InProcServer32 and CLSID\*\LocalServer32), 64-bit and 32-bit.
 
     .DESCRIPTION
         When elevated, loads the hive via reg.exe for full extraction: CLSIDs,
@@ -1077,10 +1084,7 @@ function Get-MsixComServerEntry {
 
         $hive = _MsixOpenOfflineHive -Path $datPath
         try {
-            foreach ($branch in @(
-                'REGISTRY\MACHINE\SOFTWARE\Classes\CLSID',
-                'REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Classes\CLSID'
-            )) {
+            foreach ($branch in $script:MsixClsidBranches) {
                 $branchKey = _MsixOfflineOpenKey -Parent $hive -SubKey $branch
                 if ($branchKey -eq [IntPtr]::Zero) { continue }
                 try {
@@ -1416,11 +1420,12 @@ function Get-MsixHeuristicFinding {
         foreach ($rt in (Get-MsixBundledRuntime -PackagePath $PackagePath -WorkspacePath $shared)) {
             $dedupeNote = 'autofix: pass -DeduplicateBundledRuntime + the framework identity to Invoke-MsixAutoFixFromAnalysis'
             if (-not $rt.CanAutoFix) { $dedupeNote = "no autofix: $($rt.Blocker)" }
+            $preset = if ($rt.Kind -eq 'Python') { 'None' } else { $rt.Kind }
             $out.Add([pscustomobject]@{
                 Severity       = 'Info'
                 Category       = 'BundledRuntime'
                 Symptom        = "Package bundles a private $($rt.Kind) runtime ($($rt.SizeMB) MB at $($rt.RuntimeRoot)) - its own servicing point on every update."
-                Recommendation = "Package the runtime ONCE with New-MsixFrameworkPackage, then wire this app to it: Add-MsixRuntimeDependency -PackagePath '$PackagePath' -FrameworkName <name> -FrameworkMinVersion <ver> -FrameworkPublisher <publisher> -Runtime $($rt.Kind)  ($dedupeNote)"
+                Recommendation = "Package the runtime ONCE with New-MsixFrameworkPackage, then wire this app to it: Add-MsixRuntimeDependency -PackagePath '$PackagePath' -FrameworkName <name> -FrameworkMinVersion <ver> -FrameworkPublisher <publisher> -Runtime $preset  ($dedupeNote)"
                 Evidence       = $rt.RuntimeRoot
                 AppId          = $null
                 RuntimeEntries = @($rt)
@@ -1633,7 +1638,7 @@ function Get-MsixHeuristicFinding {
             $out.Add([pscustomobject]@{
                 Severity       = 'Info'
                 Category       = 'ComServer'
-                Symptom        = "Registry.dat registers $($inprocPkg.Count) in-process COM server(s) with DLLs inside the package. External COM clients cannot activate them without a com:Extension declaration in the manifest."
+                Symptom        = "Registry.dat registers $($inprocPkg.Count) in-process COM server(s) with DLLs inside the package. A 64-bit program in the package finds the classes in Classes\CLSID, a 32-bit program those in Classes\WOW6432Node\CLSID (in an x86 package both); a class in another key works only when the manifest declares it. A program outside the package cannot use them, declared or not."
                 # -join, NOT Join-String: Join-String is PS6+ and does not exist
                 # on Windows PowerShell 5.1. It threw CommandNotFoundException,
                 # which this block's catch converted into a generic ScannerError -
@@ -1980,7 +1985,9 @@ function Get-MsixBundledRuntime {
         with the reason in Blocker, for a self-contained .NET app (the runtime
         and the app share one folder), for a runtime that is the package root,
         for one that holds the program an Application starts, and for one with
-        other files in it (OtherFiles lists the first ten).
+        other files in it (OtherFiles lists the first ten). It is $false for
+        every Python too: an app starts its private Python by path, and nothing
+        in the package can point it to the copy in a framework package.
 
     .PARAMETER PackagePath
         The .msix file to inspect.
@@ -2052,6 +2059,7 @@ function Get-MsixBundledRuntime {
                 if ($isPackageRoot) { $blocker = 'the runtime sits in the package root.' }
                 elseif ($started)   { $blocker = "the app starts '$($started[0])', which is in the runtime folder." }
                 elseif ($other)     { $blocker = "the folder also holds $($other.Count) file(s) that are not part of the runtime, such as '$($other[0])'." }
+                elseif ($kind -eq 'Python') { $blocker = 'the app starts this Python by its path, and nothing can point it to the Python of a framework package.' }
             }
             [pscustomobject]@{
                 Kind        = $kind

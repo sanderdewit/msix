@@ -192,7 +192,8 @@ function Test-MsixDeployment {
     # phase marker so the mockable seam can discriminate the calls.
     $install = _MsixInvokeInVM -VMName $VMName -Credential $Credential -ArgumentList @('install', $vmPkg, $vmCert, $identityName, $vmMods) -ScriptBlock {
         param($phase, $pkgPath, $certPath, $idName, $modPaths)
-        $r = [ordered]@{ Installed = $false; PackageFullName = $null; ModificationsInstalled = 0; Error = $null }
+        # By the clock of the VM: that is the one its event logs have.
+        $r = [ordered]@{ StartedAt = Get-Date; Installed = $false; PackageFullName = $null; ModificationsInstalled = 0; Error = $null }
         try {
             if ($certPath) {
                 Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
@@ -222,8 +223,8 @@ function Test-MsixDeployment {
     }
 
     # Launch via the AppsFolder AUMID and probe liveness inside the VM.
-    $probe = _MsixInvokeInVM -VMName $VMName -Credential $Credential -ArgumentList @('probe', $install.PackageFullName, $launchAppId, $SettleSeconds, [bool]$RequireWindow) -ScriptBlock {
-        param($phase, $pfn, $appId, $settle, $requireWindow)
+    $probe = _MsixInvokeInVM -VMName $VMName -Credential $Credential -ArgumentList @('probe', $install.PackageFullName, $launchAppId, $SettleSeconds, [bool]$RequireWindow, $install.StartedAt) -ScriptBlock {
+        param($phase, $pfn, $appId, $settle, $requireWindow, $since)
         $r = [ordered]@{ Launched = $false; ProcessAlive = $false; WindowAppeared = $null; CrashDetected = $false; Events = @(); Error = $null }
         try {
             $family = ($pfn -split '_')[0] + '_' + ($pfn -split '_')[-1]
@@ -241,8 +242,7 @@ function Test-MsixDeployment {
                 $r.WindowAppeared = [bool](@($new | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0)
             }
 
-            # WER + AppXDeployment errors in the last few minutes.
-            $since = (Get-Date).AddMinutes(-5)
+            # WER + AppXDeployment errors since the install began.
             $wer = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; StartTime = $since } -ErrorAction SilentlyContinue)
             $appx = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $since } -ErrorAction SilentlyContinue)
             $r.CrashDetected = ($wer.Count -gt 0)

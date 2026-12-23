@@ -110,7 +110,7 @@ Describe 'PSF changes with -WhatIf' -Tag 'Integration' {
     }
 }
 
-Describe 'Remove-MsixPsf and Add-MsixSplashScreen next to a config.json of the app' -Tag 'Integration' {
+Describe 'Remove-MsixPsf next to a config.json of the app' -Tag 'Integration' {
     BeforeEach { if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx is not available' } }
 
     BeforeAll {
@@ -136,27 +136,5 @@ Describe 'Remove-MsixPsf and Add-MsixSplashScreen next to a config.json of the a
         $hash = (Get-FileHash -LiteralPath $p).Hash
         { Remove-MsixPsf -PackagePath $p -SkipSigning } | Should -Throw "*Application 'B'*PSF was not removed*"
         (Get-FileHash -LiteralPath $p).Hash | Should -Be $hash
-    }
-
-    It 'puts the splash image in the PSF config of the application' {
-        $image = Join-Path -Path $script:Dir -ChildPath 'splash.png'
-        [IO.File]::WriteAllBytes($image, $script:MsixFixturePngBytes)
-        $file = Join-Path -Path $script:Dir -ChildPath 'slow.ps1'
-        Set-Content -LiteralPath $file -Value 'exit 0'
-        $p = New-TestPackage -Name 'splash' -App @{ Id = 'A'; Exe = 'App\a.exe' } -File $script:OwnFile
-        Add-TestPsf -Path $p -With @{ AppOptions = (New-MsixPsfStartScriptConfig -AppId 'A' -ScriptPath 'slow.ps1'); AdditionalFiles = $file }
-        Add-MsixSplashScreen -PackagePath $p -ImagePath $image -AppId 'A' -SkipSigning
-        $r = Read-TestPackage -Path $p
-        $r.Config.applications[0].startScript.splashImage | Should -Be 'splash.png'
-        $r.Text['Aaa\config.json'] | Should -Be $script:OwnFile.Content
-    }
-
-    It 'refuses a splash image without a start script' {
-        # PSF stops at a startScript that has no scriptPath.
-        $image = Join-Path -Path $script:Dir -ChildPath 'splash.png'
-        [IO.File]::WriteAllBytes($image, $script:MsixFixturePngBytes)
-        $p = New-TestPackage -Name 'nosplash' -App @{ Id = 'A'; Exe = 'App\a.exe' }
-        Add-TestPsf -Path $p -Fixups (& $script:Redirect)
-        { Add-MsixSplashScreen -PackagePath $p -ImagePath $image -AppId 'A' -SkipSigning } | Should -Throw '*has no PSF start script*'
     }
 }

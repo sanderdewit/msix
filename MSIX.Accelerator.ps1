@@ -274,6 +274,11 @@ function Import-MsixAccelerator {
         feeds Invoke-MsixAccelerator (or can be inspected and applied
         manually).
 
+        Each fixup has the program it is for in 'process', as the recipe has it
+        in processes[].executable: a regular expression for the name without
+        .exe. A program that the recipe lists without fixups gets an item with
+        only a 'process'.
+
         Non-PSF fix types (Capability, Dependency, anything unrecognised)
         are surfaced under ManualNotes so the operator can action them.
 
@@ -345,11 +350,14 @@ function Import-MsixAccelerator {
                         }
                     }
                     foreach ($proc in @($cfg.processes)) {
-                        foreach ($f in @($proc.fixups)) {
-                            if (-not $f.dll) { continue }
+                        $fixups = @($proc.fixups | Where-Object { $_.dll })
+                        # Listed without fixups: later items do not apply to it.
+                        if ($proc.executable -and $fixups.Count -eq 0) { $report.SuggestedFixups += @{ process = $proc.executable } }
+                        foreach ($f in $fixups) {
                             # The recipe has the settings in PSF's own form, so
                             # they go to config.json as they are.
                             $fixup = @{ dll = (_MsixGetPsfFixupBaseName -Dll $f.dll) + '.dll' }
+                            if ($proc.executable) { $fixup['process'] = $proc.executable }
                             if ($f.config) {
                                 _MsixConvertAcceleratorSwitch -Node $f.config
                                 $fixup['config'] = $f.config
@@ -428,7 +436,7 @@ function Invoke-MsixAccelerator {
         Write-MsixLog -Level Warning -Message "Accelerator declares ConversionStatus '$($accel.Status)'. Proceeding anyway, but review FixSteps first."
     }
 
-    if ($accel.SuggestedFixups.Count -eq 0 -and $accel.AppOptions.Count -eq 0) {
+    if (@($accel.SuggestedFixups | Where-Object { $_['dll'] }).Count -eq 0 -and $accel.AppOptions.Count -eq 0) {
         Write-MsixLog -Level Warning -Message 'Accelerator contains no PSF fixups; nothing to inject. Returning report only.'
         return $accel
     }

@@ -5,6 +5,104 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.10 - 2026-12-23 — Start scripts that can stop an app, and other smaller fixes
+
+The review of 0.75.6 also turned up smaller problems, which 0.75.7 left open. This release fixes
+them. Every change in the code has a test that fails on 0.75.9. What changed for the Package Support
+Framework (PSF) and the AutoFix loop was also run in Windows Sandbox (build 26100), with PSF
+v2026.07.01.
+
+### Fixed: Package Support Framework
+
+- **`-StopOnScriptError` did nothing.** The module wrote it where PSF does not read it, and PSF's
+  launcher does not look at the exit code of a script. When a start script fails now, the app does
+  not start and the user gets a message. The package gets a `StartingScriptWrapper.ps1` of the
+  module for this, in place of PSF's. A package that has the setting already is corrected, with a
+  warning, the next time PSF is added to it.
+- **A start script does not run on a PC that allows no scripts**, the default of Windows clients:
+  the app starts without it, and nobody gets a message. `New-MsixPsfStartScriptConfig` and
+  `Add-MsixStandardScript` have `-ExecutionPolicy` now, which gives the scripts of the app a policy
+  of their own. Without it nothing changes, but `Add-MsixPsfV2` warns.
+- **A fixup of an accelerator went to every application**, also when the recipe has it for one
+  program. A fixup can have a `process` now: a regular expression for the name of the program, as
+  in PSF. That also reaches another program that the app starts. The package gets the PSF files of
+  that program's architecture as well.
+- **A 64-bit program could not start a 32-bit program of the same package, or the other way round**,
+  when both get PSF: "file not found" (error 2). PSF starts such a program through `PsfRunDll32.exe`
+  or `PsfRunDll64.exe`, and finds that file in the package root only. The module put it next to the
+  app. It is in the root now, also for a package that has PSF already, the next time PSF is added.
+- **On a PC without the Visual C++ runtime the app starts without its fixups**, and nobody gets a
+  message: PSF's own files need that runtime. `Add-MsixPsfV2` warns when the package does not hold
+  it. AutoFix with `-VcRuntimeSourceFolder` bundles it for PSF too, after the stages that add PSF.
+- **`Add-MsixSplashScreen` never showed an image**: PSF has no splash screen. The cmdlet is
+  obsolete, and so are `-SplashImagePath` and `-SplashAppId` of `Invoke-MsixAutoFix`. They change
+  nothing and log a warning.
+
+### Fixed: COM classes, capabilities and certificates
+
+- **COM classes and shell extensions that only a 32-bit installer registers were not found.** They
+  are under `Classes\WOW6432Node\CLSID` in the package's registry, and the scanners looked in
+  another key. AutoFix declares them now. The declaration also makes a class work that is in a key
+  where the app does not look, such as a 32-bit class in `Classes\CLSID` of an x64 package. A 32-bit
+  shell handler works for a 64-bit program too: Windows loads it in a 32-bit process of its own.
+- **The help of `Add-MsixComServerExtension` promised a class for other programs.** Windows does
+  not let a program outside the package load a DLL from it: "access denied" (0x80070005). The help,
+  the finding and the limitations say so now.
+- **`Add-MsixCapability -Names webcam` gave a manifest that MakeAppx refuses.** `webcam`,
+  `microphone`, `location` and eight others are device capabilities, with an element of their own.
+  `-Namespace device` writes that element for any name.
+- **`New-MsixSelfSignedCertificate` left the certificate with its private key in the user's store**
+  every time. The private key is only in the `.pfx` file now, unless you add `-KeepInStore`. A copy
+  of the certificate without it stays in `Cert:\CurrentUser\CA`, where Windows puts one.
+- **Signing failed when the timestamp server missed one request.** It tries up to three times now.
+  And when signtool only reports "An unexpected internal error has occurred", the message has the
+  error code and what it means: no network connection (0x800708CA), or a certificate that is not
+  the publisher's (0x8007000B).
+
+### Fixed: AutoFix, plans and reports
+
+- **`Invoke-MsixAutoFixLoop -CaptureTrace` traced the wrong package**: the version that was on the
+  PC, not the one it had just changed. It installs the package of each pass, traces it and removes
+  it again. It leaves an app alone that is on the PC already, and refuses `-SkipSigning`.
+- **`-StopOn NoRegressions` hardly ever stopped the loop**: two traces of the same package had 173
+  "new" failures. Process Monitor records the whole PC, and `Compare-MsixTrace` took a path in other
+  upper and lower case for another path. Case makes no difference now, and the loop compares only
+  the programs in the package: `-ProcessName` of `Compare-MsixTrace` and `Get-MsixProcMonFailure`
+  takes several names. A trace in which the app did not run does not count, and the loop says so.
+  The loop also ends when a pass has nothing new to apply, instead of tracing the same package again.
+- **`New-MsixRemediationPlan` could not take the plan of AutoFix.** The stages of that plan have
+  their commands as data now. `Invoke-MsixAutoFixFromAnalysis -DryRun`, a YAML file for review and
+  `Invoke-MsixRemediationPlan` give the same package as AutoFix. Only the removal of a bundled
+  runtime cannot be in such a file.
+- **`Invoke-MsixAutoFixFromAnalysis` and `Invoke-MsixAutoFix` returned the objects of their steps
+  as well**, such as that of the VC++ bundling. They return their own object only.
+- **The Notepad++ playbook did not match a repackaged Notepad++**: it asked for the identity and the
+  publisher of the vendor. It looks at the program now.
+- **`Invoke-MsixBulkAnalysis -Resume` skipped packages that had failed.** They are analysed again,
+  after the new ones, and keep one row each.
+- **A bundled Python was offered for removal**, and nothing took its place: an app starts its
+  private Python by path. It stays now.
+
+### Fixed: other
+
+- **A cmdlet that found nothing to change wrote no file at `-OutputPath`**, and the next step failed
+  on it. This goes for every cmdlet that changes a package, and for
+  `Invoke-MsixAutoFixFromAnalysis`. It copies the package there now, and signs the copy with `-Pfx`.
+- **A registry DWORD of 0x80000000 or higher gave an error** in `New-MsixModificationPackage`.
+- **`Compare-MsixPackage` listed `AppxBlockMap.xml` with every change**: the exclusions, also your own,
+  did not work for files in the root of the package.
+- **Process Monitor was not found where `Install-MsixProcMon` puts it.**
+- **`Test-MsixDeployment` counted errors from up to five minutes before the test** as errors of the
+  app. It starts at the moment of the install now, by the clock of the VM.
+- **Examples in the help, the README, EXAMPLES.md and TEST-PLAN.md used parameters that do not
+  exist.** They are corrected, and a test checks every example now.
+
+### Changed
+
+- `New-MsixSelfSignedCertificate` no longer leaves a certificate for signing without `-Pfx`. Pass
+  its `PfxPath` and `PfxPassword` on, or add `-KeepInStore`.
+- A stage in the plan of `Invoke-MsixAutoFixFromAnalysis` has `Steps` instead of `Action`.
+
 ## v0.75.9 - 2026-12-23 — Writes to fixed folders, and three settings that did nothing
 
 Four errors turned up while the write access of 0.75.8 was measured. This release fixes them. The

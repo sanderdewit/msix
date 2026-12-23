@@ -65,6 +65,19 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
         }
     }
 
+    Context 'The same path in other upper and lower case' {
+        It 'is the same failure' {
+            # Seen in two traces of one package: most "new" failures were this.
+            $base = NewLog @(FsRow 'C:\Program Files\WindowsApps\Contoso.App_1.0.0.0_x64__abc\one.log')
+            $cand = NewLog @(FsRow 'C:\Program Files\WindowsApps\contoso.app_1.0.0.0_x64__abc\One.log')
+
+            $diff = Compare-MsixTrace -Baseline $base -Candidate $cand
+            $diff.Summary.PersistedRowCount  | Should -Be 1
+            $diff.Summary.IntroducedRowCount | Should -Be 0
+            $diff.Summary.ResolvedRowCount   | Should -Be 0
+        }
+    }
+
     Context 'Completely disjoint traces' {
         It 'All baseline rows appear as Resolved; all candidate rows as Introduced' {
             $baseRow = FsRow 'C:\Program Files\WindowsApps\app\old.log'
@@ -106,6 +119,28 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
             # Only the filesystem row maps to FileRedirectionFixup.
             $diff.Introduced | Should -Not -BeNullOrEmpty
             $diff.Introduced | ForEach-Object { $_.Category | Should -Be 'FileRedirectionFixup' }
+        }
+    }
+
+    Context '-ProcessName on a Process Monitor capture' {
+        It 'compares only the rows of the named programs' {
+            $base = Join-Path $TestDrive 'before.pml'
+            $cand = Join-Path $TestDrive 'after.pml'
+            $base, $cand | ForEach-Object { Set-Content -LiteralPath $_ -Value 'x' }
+            Mock -ModuleName MSIX Resolve-MsixProcMonPath { 'C:\tools\Procmon.exe' }
+            Mock -ModuleName MSIX Invoke-MsixProcess {
+                # Every capture has another failure of another program.
+                $csv = $ArgumentList[[array]::IndexOf($ArgumentList, '/SaveAs') + 1]
+                Set-Content -LiteralPath $csv -Value @(
+                    '"Process Name","PID","Operation","Path","Result"'
+                    '"app.exe","10","CreateFile","C:\Program Files\WindowsApps\app\a.log","ACCESS DENIED"'
+                    '"helper.exe","11","CreateFile","C:\Program Files\WindowsApps\app\b.log","ACCESS DENIED"'
+                    "`"svchost.exe`",`"4`",`"CreateFile`",`"C:\Program Files\WindowsApps\$([IO.Path]::GetFileName($csv))`",`"ACCESS DENIED`"")
+            }
+            (Compare-MsixTrace -Baseline $base -Candidate $cand 6>$null).Summary.IntroducedRowCount | Should -Be 1
+            $own = (Compare-MsixTrace -Baseline $base -Candidate $cand -ProcessName app.exe, helper.exe 6>$null).Summary
+            $own.PersistedRowCount  | Should -Be 2
+            $own.IntroducedRowCount | Should -Be 0
         }
     }
 

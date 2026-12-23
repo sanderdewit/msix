@@ -150,6 +150,7 @@ function Import-MsixSparseShellExtension {
             $candidates = @(Get-MsixNestedPackageCandidate -PackagePath $PackagePath)
             if (-not $candidates -or $candidates.Count -eq 0) {
                 Write-MsixLog -Level Info -Message 'No nested package found inside the outer .msix; nothing to merge.'
+                _MsixCopyUnchangedPackage -PackagePath $fileinfo.FullName -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
                 return
             }
             if ($candidates.Count -gt 1) {
@@ -175,6 +176,7 @@ function Import-MsixSparseShellExtension {
                 # stripped). Nothing to merge — skip gracefully rather than
                 # aborting the whole auto-fix run.
                 Write-MsixLog -Level Warning -Message "Nested package '$NestedPackagePath' is referenced but not present inside the package; skipping the sparse-shell merge."
+                _MsixCopyUnchangedPackage -PackagePath $fileinfo.FullName -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
                 return
             }
         }

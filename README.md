@@ -237,6 +237,19 @@ Add-MsixPsfV2 -PackagePath app.msix `
     -Pfx cert.pfx -PfxPassword $pw
 ```
 
+The fixups load in the program of every application in the package. For another
+program that the app starts, add its name without `.exe`, as a regular
+expression:
+
+```powershell
+$helperEnv = New-MsixPsfEnvVarConfig -Variables @{ APP_MODE = 'helper' }
+$helperEnv['process'] = 'updater.*'
+Add-MsixPsfV2 -PackagePath app.msix -Fixups @($frf, $helperEnv) -Pfx cert.pfx -PfxPassword $pw
+```
+
+PSF's fixups need the Visual C++ runtime. `Add-MsixPsfV2` says so when the
+package does not hold it; `Add-MsixVcRuntimeBundle` adds it.
+
 Modern File Redirection (MFR — TMurgent fork, ILV-aware):
 
 ```powershell
@@ -268,11 +281,11 @@ Invoke-MsixSigning -PackagePath app.msix -Signer TrustedSigning `
     -TrustedSigningAccount 'contoso' -TrustedSigningProfile 'Code Signing' `
     -TrustedSigningEndpoint 'https://weu.codesigning.azure.net'
 
-# Azure Key Vault via AzureSignTool
+# Azure Key Vault via AzureSignTool (which signs in itself: managed identity,
+# az login or AZURE_* variables)
 Invoke-MsixSigning -PackagePath app.msix -Signer AzureSignTool `
     -KeyVaultUrl 'https://my-vault.vault.azure.net' `
-    -KeyVaultCertificate 'my-cert' `
-    -KeyVaultClientId $spId -KeyVaultClientSecret $spSecret
+    -KeyVaultCertificate 'my-cert'
 ```
 
 ---
@@ -299,7 +312,7 @@ New-MsixStandardScript -Name CreateShortcut `
 Add-MsixStandardScript -PackagePath app.msix -AppId 'App' `
     -Name CreateShortcut `
     -Parameters @{ DisplayName = 'Contoso'; Target = 'contoso.exe' } `
-    -RunOnce -WaitForScriptToFinish `
+    -RunOnce -WaitForScriptToFinish -ExecutionPolicy RemoteSigned `
     -Pfx cert.pfx -PfxPassword $pw
 
 # Sign any script with the same cert
@@ -441,7 +454,8 @@ via makepri, and `Set-MsixBrandMetadata -RegeneratePri` makes brand edits on
 `Add-MsixRuntimeDependency` wires each consumer (`<PackageDependency>` +
 optional `JAVA_HOME`/`DOTNET_ROOT` env wiring). `Get-MsixBundledRuntime`
 detects private runtime copies in captures, and autofix can strip + rewire
-them (opt-in, explicit framework identity).
+them (opt-in, explicit framework identity; not for Python, which an app starts
+by path).
 
 **Modification packages:** `New-MsixModificationPackage` layers files AND
 settings (`-RegistryContent` builds `Registry.dat`/`User.dat`) onto a vendor

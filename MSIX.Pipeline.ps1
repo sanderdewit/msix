@@ -276,6 +276,35 @@
 #      apply in one place instead of four.
 # =============================================================================
 
+function _MsixCopyUnchangedPackage {
+    <#
+    For a cmdlet that found nothing to change. The next step still expects the
+    package at -OutputPath, so it gets a copy there, signed when the caller
+    gave a certificate. Without -OutputPath nothing happens.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param(
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [string]$OutputPath,
+        [switch]$SkipSigning,
+        [string]$Pfx,
+        [SecureString]$PfxPassword
+    )
+    if (-not $OutputPath -or $WhatIfPreference) { return }
+    $source = (Get-Item -LiteralPath $PackagePath -ErrorAction Stop).FullName
+    if ($source -eq $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)) { return }
+
+    $scratch = Join-Path -Path $env:TEMP -ChildPath ("msix-copy-{0}{1}" -f ([guid]::NewGuid().ToString('N').Substring(0,8)), ([IO.Path]::GetExtension($source)))
+    try {
+        Copy-Item -LiteralPath $source -Destination $scratch -Force
+        if ($Pfx -and -not $SkipSigning) { _MsixSignPackage -PackagePath $scratch -Pfx $Pfx -PfxPassword $PfxPassword }
+        Move-Item -LiteralPath $scratch -Destination $OutputPath -Force
+    } finally {
+        _MsixRemoveScratch -Path $scratch
+    }
+    Write-MsixLog -Level Info -Message "Nothing changed; '$OutputPath' is a copy of the package."
+}
+
 function _MsixMutatePackage {
     <#
     .SYNOPSIS
@@ -293,7 +322,8 @@ function _MsixMutatePackage {
           4. Invoke -Mutator { param($workspace) ... }. The mutator returns:
                * `$null` (or `$false`, or an empty hashtable's literal `@{}`)
                  -> "nothing to do". Helper logs -NoChangeMessage, returns `$null`,
-                 nothing is repacked or signed.
+                 nothing is repacked. With -OutputPath, a copy of the package
+                 is written there.
                * A [hashtable] / [pscustomobject] of summary fields ->
                  "package was mutated, please repack". Helper packs to a
                  scratch path, signs at scratch, Move-Item to target on
@@ -409,6 +439,7 @@ function _MsixMutatePackage {
 
         if (-not $hasChanges) {
             Write-MsixLog -Level Info -Message $NoChangeMessage
+            _MsixCopyUnchangedPackage -PackagePath $fileinfo.FullName -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
             return $null
         }
 

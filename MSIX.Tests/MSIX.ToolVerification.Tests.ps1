@@ -237,6 +237,27 @@ Describe 'Helper executables are verified before execution (#147)' -Tag 'Securit
         }
     }
 
+    It 'finds Process Monitor where Install-MsixProcMon puts it, and verifies it' {
+        # A new session did not see the copy that the module installed itself.
+        $root = Join-Path $TestDrive 'root'
+        $exe = Join-Path $root 'procmon\Procmon.exe'
+        $null = New-Item -ItemType Directory -Path (Split-Path $exe)
+        Set-Content -LiteralPath $exe -Value 'x'
+        $before = $env:MSIX_PROCMON_PATH
+        Remove-Item Env:\MSIX_PROCMON_PATH -ErrorAction SilentlyContinue
+        try {
+            Mock -ModuleName MSIX Get-MsixToolsRoot { $root }.GetNewClosure()
+            Mock -ModuleName MSIX Get-Command { }
+            Mock -ModuleName MSIX _MsixTestTrustedExecutable { $true }
+            Resolve-MsixProcMonPath | Should -Be $exe
+            Mock -ModuleName MSIX _MsixTestTrustedExecutable { $false }
+            Resolve-MsixProcMonPath | Should -Not -Be $exe
+            # No tools at all is no reason to fail.
+            Mock -ModuleName MSIX Get-MsixToolsRoot { throw 'No toolchain found.' }
+            { Resolve-MsixProcMonPath } | Should -Not -Throw
+        } finally { if ($before) { $env:MSIX_PROCMON_PATH = $before } }
+    }
+
     It 'accepts a genuinely signed executable' {
         $ok = InModuleScope MSIX {
             _MsixTestTrustedExecutable -Path "$env:WINDIR\System32\where.exe" -ToolName 'probe'

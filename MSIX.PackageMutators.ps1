@@ -2,7 +2,7 @@
 # MSIX package mutators (split from MSIX.Heuristics.ps1 in issue #38)
 # -----------------------------------------------------------------------------
 # Functions that modify a .msix in place via _MsixMutatePackage:
-#   Add-MsixCapability, Remove-Msix*Artifact, Add-MsixSplashScreen,
+#   Add-MsixCapability, Remove-Msix*Artifact,
 #   Update-MsixPackageVersion. Each wraps the unpack -> mutate ->
 #   atomic-repack-sign-move helper defined in MSIX.Pipeline.ps1.
 # Scanners (Get-Msix*) live in MSIX.Scanners.ps1.
@@ -37,6 +37,18 @@ $script:KnownCapabilities = [ordered]@{
     'voipCall'                       = 'uap'
     'chat'                           = 'uap'
     'remoteSystem'                   = 'uap'
+    # device — <DeviceCapability> (those that need no <Device> inside)
+    'webcam'                         = 'device'
+    'microphone'                     = 'device'
+    'location'                       = 'device'
+    'bluetooth'                      = 'device'
+    'proximity'                      = 'device'
+    'radios'                         = 'device'
+    'wiFiControl'                    = 'device'
+    'pointOfService'                 = 'device'
+    'optical'                        = 'device'
+    'activity'                       = 'device'
+    'gazeInput'                      = 'device'
 }
 
 function Get-MsixKnownCapability {
@@ -49,6 +61,7 @@ function Get-MsixKnownCapability {
         Read-only enumeration of the capabilities Add-MsixCapability can
         resolve to a namespace without an explicit -Namespace override.
         Pipe to Where-Object Namespace -eq 'rescap' to filter by class.
+        'device' stands for a <DeviceCapability>, such as webcam.
 
     .EXAMPLE
         # Show all rescap capabilities the module recognises
@@ -68,14 +81,14 @@ function Get-MsixKnownCapability {
 function Add-MsixCapability {
     <#
     .SYNOPSIS
-        Adds one or more capabilities (standard or rescap) to a package's
+        Adds one or more capabilities (standard, rescap or device) to a package's
         AppxManifest.xml. Idempotent. Repacks + signs unless -SkipSigning.
 
     .DESCRIPTION
         For each name in -Names, the namespace is resolved against the
         module's known-capabilities table (Get-MsixKnownCapability) and the
-        appropriate `<Capability>` / `<uap:Capability>` / `<rescap:Capability>`
-        element is added under `<Package><Capabilities>`. Adds the namespace
+        appropriate `<Capability>` / `<uap:Capability>` / `<rescap:Capability>` /
+        `<DeviceCapability>` element is added under `<Package><Capabilities>`. Adds the namespace
         declaration when needed.
 
         Idempotency: existing entries with the same Name attribute are skipped
@@ -98,7 +111,8 @@ function Add-MsixCapability {
         to declare capabilities the module's known-capabilities table doesn't
         recognise yet (without editing MSIX.Heuristics.ps1#KnownCapabilities).
         One of: 'standard', 'uap', 'uap2', 'uap3', 'uap4', 'uap5', 'uap6',
-        'uap7', 'uap8', 'uap10', 'rescap'.
+        'uap7', 'uap8', 'uap10', 'rescap', or 'device' for a
+        <DeviceCapability>.
 
     .PARAMETER OutputPath
         If set, write the repacked package here instead of overwriting -PackagePath.
@@ -123,6 +137,10 @@ function Add-MsixCapability {
             -Names runFullTrust,internetClient -SkipSigning
 
     .EXAMPLE
+        # Camera and microphone (device capabilities)
+        Add-MsixCapability -PackagePath app.msix -Names webcam,microphone -SkipSigning
+
+    .EXAMPLE
         # Declare a capability the lookup table doesn't know yet
         Add-MsixCapability -PackagePath app.msix `
             -Names 'previewStore' -Namespace uap8 -SkipSigning
@@ -143,7 +161,7 @@ function Add-MsixCapability {
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
         [Parameter(Mandatory)] [string[]]$Names,
-        [ValidateSet('standard','uap','uap2','uap3','uap4','uap5','uap6','uap7','uap8','uap10','rescap')]
+        [ValidateSet('standard','uap','uap2','uap3','uap4','uap5','uap6','uap7','uap8','uap10','rescap','device')]
         [string]$Namespace,
         [string]$OutputPath,
         [Alias('NoSign')]
@@ -1154,76 +1172,56 @@ function Remove-MsixShellRegistryArtifact {
 function Add-MsixSplashScreen {
     <#
     .SYNOPSIS
-        Adds a splash-screen image to the PSF launcher config so users see
-        feedback while a slow startScript runs. Requires PSF already to be
-        injected (Add-MsixPsfV2 first).
+        Obsolete: the Package Support Framework has no splash screen, so this
+        cmdlet does not change the package.
 
     .DESCRIPTION
-        Copies -ImagePath next to the existing config.json (the one created by
-        Add-MsixPsfV2) and patches the targeted application's startScript
-        section to reference it. Repacks + re-signs unless -SkipSigning.
+        Before 0.75.10 this cmdlet wrote a splashImage setting to PSF's
+        config.json. PSF does not know that setting, so users never saw the
+        image. Existing scripts can still call the cmdlet: it logs a warning,
+        and with -OutputPath it copies the package there.
 
-        The application needs a start script already: PSF does not start an app
-        whose startScript names no script. Add one first with
-        Add-MsixStandardScript, or with Add-MsixPsfV2 -AppOptions.
-
-        Idempotent: re-running with the same -ImagePath / -AppId overwrites
-        the splashImage entry to match.
-
-        Integrates with Invoke-MsixAutoFix via -SplashImagePath / -SplashAppId.
+        To show something while a slow start script runs, run the script with
+        -ShowWindow (New-MsixPsfStartScriptConfig), or let the script show a
+        window of its own.
 
     .PARAMETER PackagePath
-        The .msix to modify (must already use PsfLauncher).
+        The .msix. It is not changed.
 
     .PARAMETER ImagePath
-        PNG/JPG to display. Copied into the package folder next to config.json.
+        Not used.
 
     .PARAMETER AppId
-        Application id whose config.json gets the splash entry.
+        Not used.
 
     .PARAMETER OutputPath
-        Write the modified package here instead of overwriting -PackagePath.
+        Copy the package here.
 
     .PARAMETER SkipSigning
-        Skip the signing pass. Alias: -NoSign.
+        Do not sign the copy at -OutputPath. Alias: -NoSign.
 
     .PARAMETER Pfx
-        Signing certificate (.pfx) path.
+        Signing certificate (.pfx) path for the copy at -OutputPath.
 
     .PARAMETER PfxPassword
         SecureString password for the .pfx.
 
-    .EXAMPLE
-        # Standalone use after Add-MsixPsfV2 has injected PSF with a start script
-        Add-MsixSplashScreen -PackagePath app.msix `
-            -ImagePath .\splash.png -AppId App `
-            -Pfx cert.pfx -PfxPassword $pw
-
-    .EXAMPLE
-        # As part of an Invoke-MsixAutoFix run (sign-once pattern)
-        Invoke-MsixAutoFix -PackagePath app.msix `
-            -PsfFixups @(New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log') `
-            -PsfAppOptions @(New-MsixPsfStartScriptConfig -AppId App -ScriptPath setup.ps1) `
-            -SplashImagePath .\splash.png -SplashAppId App `
-            -Pfx cert.pfx -PfxPassword $pw
-
     .PARAMETER UnsignedOutputPath
-        If signing fails, preserve the unsigned scratch package at this path
-        for inspection. The user's -PackagePath is left byte-equal to before
-        the call in this scenario.
+        Not used.
+
+    .EXAMPLE
+        # What to use instead: a start script with a visible window
+        $opt = New-MsixPsfStartScriptConfig -AppId App -ScriptPath setup.ps1 `
+            -ShowWindow -WaitForScriptToFinish -ExecutionPolicy RemoteSigned
+        Add-MsixPsfV2 -PackagePath app.msix -Fixups @() -AppOptions $opt `
+            -AdditionalFiles .\setup.ps1 -Pfx cert.pfx -PfxPassword $pw
     #>
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
-        Justification = 'ShouldProcess is invoked inside _MsixMutatePackage; PSSA cannot trace it through the scriptblock dispatch (issue #40).')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'AppId',
-        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
+        Justification = 'Kept so that existing calls still bind.')]
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
-        [Parameter(Mandatory)] [string]$ImagePath,
-        [Parameter(Mandatory)]
-        [ValidatePattern(
-            '^[A-Za-z_][A-Za-z0-9_.-]*$'
-        )]
+        [string]$ImagePath,
         [string]$AppId,
         [string]$OutputPath,
         [Alias('NoSign')]
@@ -1232,36 +1230,10 @@ function Add-MsixSplashScreen {
         [SecureString]$PfxPassword,
         [string]$UnsignedOutputPath
     )
-    if (-not (Test-Path -LiteralPath $ImagePath)) { throw "Splash image not found: $ImagePath" }
-
-    $null = _MsixMutatePackage -PackagePath $PackagePath -Operation 'splash' `
-        -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword `
-        -UnsignedOutputPath $UnsignedOutputPath `
-        -NoChangeMessage 'No splash screen changes required.' `
-        -Mutator {
-            param($workspace)
-
-            # The PSF config of this Application, not the first config.json in
-            # the package: that one can be the app's own.
-            [xml]$manifest = Get-MsixManifest -Path (Join-Path -Path $workspace -ChildPath 'AppxManifest.xml')
-            $app = Get-MsixManifestApplication -Manifest $manifest -All |
-                Where-Object { $_.GetAttribute('Id') -eq $AppId } | Select-Object -First 1
-            if (-not $app) { throw "The package has no Application with Id '$AppId'." }
-            $psf = _MsixFindPsfConfig -Workspace $workspace -LauncherPath $app.GetAttribute('Executable') -AppId $AppId
-            if (-not $psf) { throw "No PSF config.json found for Application '$AppId'; run Add-MsixPsfV2 first." }
-            if (-not $psf.Entry.PSObject.Properties['startScript'] -or -not $psf.Entry.startScript.scriptPath) {
-                throw "Application '$AppId' has no PSF start script, and PSF does not start an app whose startScript names no script. Add the start script first (Add-MsixStandardScript, or Add-MsixPsfV2 -AppOptions)."
-            }
-
-            # Copy splash next to config.json
-            $imageLeaf = (Get-Item -LiteralPath $ImagePath).Name
-            Copy-Item -LiteralPath $ImagePath -Destination ([IO.Path]::GetDirectoryName($psf.Path)) -Force
-
-            $psf.Entry.startScript | Add-Member -NotePropertyName splashImage -NotePropertyValue $imageLeaf -Force
-            # No BOM: PSF config.json is parsed by the PSF runtime (issue #146).
-            _MsixWriteUtf8 -Path $psf.Path -Text ($psf.Config | ConvertTo-Json -Depth 15)
-            @{ SplashImage = $imageLeaf; AppId = $AppId }
-        }
+    Write-MsixLog -Level Warning -Message 'Add-MsixSplashScreen is obsolete and does not change the package: the Package Support Framework has no splash screen.'
+    if ($OutputPath -and $PSCmdlet.ShouldProcess($OutputPath, 'Copy the unchanged package')) {
+        _MsixCopyUnchangedPackage -PackagePath $PackagePath -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
+    }
 }
 #endregion
 #region Version bump --------------------------------------------------------

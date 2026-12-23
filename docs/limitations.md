@@ -14,7 +14,7 @@ module exposes this same data programmatically via `Get-MsixLimitations`
 | medium   | In-process shell extensions blocked                           | desktop9 (Win11) or desktop4 IExplorerCommand|
 | medium   | WinSxS shared assemblies cannot load                          | Statically link or ship the DLLs            |
 | medium   | Shortcuts can't carry CLI arguments                           | PSF `applications[].arguments`              |
-| medium   | External processes may not see in-package COM servers         | Tune `windows.comServer` extension          |
+| medium   | Programs outside the package cannot load its COM classes      | A COM server in a process of its own        |
 | low      | Packages with services need admin to install                  | Deploy via Intune/SCCM with admin context   |
 | low      | Multiple packages can't own the same file extension           | Plan the FTA owner explicitly               |
 | low      | .NET Framework < 4.6.2 needs extra validation                 | Retarget to 4.6.2+                          |

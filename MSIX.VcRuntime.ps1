@@ -852,6 +852,7 @@ function Add-MsixVcRuntimeBundle {
             $analysis = Get-MsixVcRuntimeReference -PackagePath $fileinfo.FullName -WorkspacePath $workspace
             if (-not $analysis.Missing) {
                 Write-MsixLog -Level Info -Message 'No missing VC runtime DLLs detected; nothing to bundle.'
+                _MsixCopyUnchangedPackage -PackagePath $fileinfo.FullName -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
                 return
             }
             # What the runtime DLLs in -SourceFolder import themselves: a folder
@@ -866,6 +867,7 @@ function Add-MsixVcRuntimeBundle {
         foreach ($w in $warnings) { Write-MsixLog -Level Warning -Message $w }
         if ($plan.Count -eq 0) {
             Write-MsixLog -Level Info -Message 'No redistributable VC runtime DLL to bundle; the package is left unchanged.'
+            _MsixCopyUnchangedPackage -PackagePath $fileinfo.FullName -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
             return
         }
         Write-MsixLog -Level Info -Message ('Will bundle missing DLLs: ' + (@($plan | ForEach-Object { "$($_.Name) ($($_.Architecture))" } | Sort-Object -Unique) -join ', '))

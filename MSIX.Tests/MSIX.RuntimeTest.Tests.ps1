@@ -94,6 +94,29 @@ Describe 'Test-MsixDeployment verdict logic (mocked VM)' -Tag 'RuntimeTest' {
         $r.EventLogArtifacts | Should -Contain '2026 [WER] app.exe faulted'
     }
 
+    It 'looks for crashes from the start of the install by the clock of the VM' {
+        # It looked back five minutes from the end: a crash before the test
+        # counted, and one at the start of a long test did not.
+        $started = (Get-Date).AddHours(-3)
+        $script:RtProbeSince = $null
+        Mock -ModuleName MSIX _MsixCopyToVM {}
+        Mock -ModuleName MSIX _MsixInvokeInVM {
+            param($ArgumentList)
+            if ($ArgumentList[0] -eq 'install') {
+                $r = New-RtInstall -Ok $true
+                $r | Add-Member -NotePropertyName StartedAt -NotePropertyValue $started
+                return $r
+            }
+            if ($ArgumentList[0] -eq 'probe') {
+                $script:RtProbeSince = $ArgumentList[5]
+                return New-RtProbe -Alive $true -Crash $false -Window $null -Events @()
+            }
+            return $null
+        }
+        $null = Test-MsixDeployment -PackagePath $script:Fixture -VMName 'vm' -Credential $script:Cred 6>$null
+        $script:RtProbeSince | Should -Be $started
+    }
+
     It 'restores the checkpoint before the run when -Checkpoint is given' {
         Mock -ModuleName MSIX _MsixCopyToVM {}
         Mock -ModuleName MSIX _MsixRestoreVMCheckpoint {}

@@ -45,7 +45,7 @@ AfterAll { Remove-Module MSIX -ErrorAction SilentlyContinue }
 Describe 'Get-MsixBundledRuntime' -Tag 'Heuristics' {
 
     It 'a separate <Kind> runtime can be removed automatically' -ForEach @(
-        @{ Kind = 'Java' }, @{ Kind = 'DotNet' }, @{ Kind = 'Python' }
+        @{ Kind = 'Java' }, @{ Kind = 'DotNet' }
     ) {
         $files = @((Get-Variable -Name $Kind -Scope Script -ValueOnly) | ForEach-Object { "App\rt\$_" })
         $rt = @(Get-TestRuntime (New-RuntimeWorkspace -Files (@('App\app.exe', 'App\business.dll') + $files)))
@@ -55,6 +55,15 @@ Describe 'Get-MsixBundledRuntime' -Tag 'Heuristics' {
         $rt[0].OtherFiles  | Should -BeNullOrEmpty
         $rt[0].Blocker     | Should -BeNullOrEmpty
         $rt[0].CanAutoFix  | Should -BeTrue
+    }
+
+    It 'a separate Python runtime stays: nothing would point the app to another copy' {
+        $rt = @(Get-TestRuntime (New-RuntimeWorkspace -Files (@('App\app.exe') + @($script:Python | ForEach-Object { "App\rt\$_" }))))
+        $rt.Count         | Should -Be 1
+        $rt[0].Kind       | Should -Be 'Python'
+        $rt[0].OtherFiles | Should -BeNullOrEmpty
+        $rt[0].CanAutoFix | Should -BeFalse
+        $rt[0].Blocker    | Should -Match 'by its path'
     }
 
     It '<Kind> with <Extra> in its folder stays' -ForEach @(

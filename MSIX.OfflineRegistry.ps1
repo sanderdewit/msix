@@ -638,15 +638,17 @@ function _MsixOfflineSetValueString {
 function _MsixOfflineSetValueDword {
     <#
     .SYNOPSIS
-        Sets a REG_DWORD value on the given key.
+        Sets a REG_DWORD value on the given key: a number from 0 to
+        4294967295 (0xFFFFFFFF), or the same bits as a signed number, -1 for
+        0xFFFFFFFF.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][IntPtr]$Key,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Name,
-        [Parameter(Mandatory)][int]$Value
+        [Parameter(Mandatory)][ValidateRange(-2147483648, 4294967295)][long]$Value
     )
-    $bytes = [BitConverter]::GetBytes($Value)
+    $bytes = [BitConverter]::GetBytes([uint32]($Value -band 4294967295))
     $rc = [MsixOffReg]::ORSetValue($Key, $Name, [MsixOffReg]::REG_DWORD, $bytes, [uint32]$bytes.Length)
     if ($rc -ne 0) { throw "ORSetValue (DWORD) failed (error $rc) for '$Name'" }
 }

@@ -313,7 +313,8 @@ function Add-MsixStandardScript {
         and the package so they form a coherent signed artefact.
 
         The script runs under the execution policy of the PC, and Windows
-        clients allow no scripts by default. See New-MsixPsfStartScriptConfig.
+        clients allow no scripts by default. -ExecutionPolicy gives the app a
+        policy of its own. See New-MsixPsfStartScriptConfig.
 
     .PARAMETER PackagePath
         The .msix file to modify.
@@ -347,8 +348,12 @@ function Add-MsixStandardScript {
         package's virtual environment.
 
     .PARAMETER StopOnScriptError
-        Forwarded to New-MsixPsfStartScriptConfig. Abort app launch if the
-        script returns a non-zero exit code.
+        Forwarded to New-MsixPsfStartScriptConfig. Do not start the app when
+        the script returns another exit code than 0.
+
+    .PARAMETER ExecutionPolicy
+        Forwarded to New-MsixPsfStartScriptConfig. The PowerShell execution
+        policy for the scripts of this Application, such as RemoteSigned.
 
     .PARAMETER Timeout
         Forwarded to New-MsixPsfStartScriptConfig. Timeout in seconds. 0 = no
@@ -381,7 +386,7 @@ function Add-MsixStandardScript {
         Add-MsixStandardScript -PackagePath .\app.msix -AppId 'App' `
             -Name CreateShortcut `
             -Parameters @{ DisplayName='Contoso'; Target='contoso.exe' } `
-            -RunOnce -WaitForScriptToFinish `
+            -RunOnce -WaitForScriptToFinish -ExecutionPolicy RemoteSigned `
             -Pfx .\cert.pfx -PfxPassword (Read-Host -AsSecureString)
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -402,6 +407,8 @@ function Add-MsixStandardScript {
         [switch]$RunInVirtualEnvironment,
         [switch]$StopOnScriptError,
         [int]$Timeout = 0,
+        [ValidateSet('RemoteSigned', 'Unrestricted', 'Bypass')]
+        [string]$ExecutionPolicy,
         [switch]$EndScript,
         [string]$Pfx,
         [SecureString]$PfxPassword,
@@ -428,6 +435,8 @@ function Add-MsixStandardScript {
         }
         New-MsixStandardScript @genArgs | Out-Null
 
+        $policy = @{}
+        if ($ExecutionPolicy) { $policy['ExecutionPolicy'] = $ExecutionPolicy }
         $startBlock = New-MsixPsfStartScriptConfig -AppId $AppId `
             -ScriptPath              $ScriptFileName `
             -RunOnce:$RunOnce `
@@ -436,7 +445,7 @@ function Add-MsixStandardScript {
             -RunInVirtualEnvironment:$RunInVirtualEnvironment `
             -StopOnScriptError:$StopOnScriptError `
             -Timeout $Timeout `
-            -EndScript:$EndScript
+            -EndScript:$EndScript @policy
 
         $psfArgs = @{
             PackagePath     = $PackagePath

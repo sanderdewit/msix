@@ -46,6 +46,19 @@ Describe 'Mutators sign with a PFX file or with a certificate from the store' -T
         (Get-MsixManifest -Path $fx.PackagePath).OuterXml | Should -Match 'FileSystemWriteVirtualization'
     }
 
+    It 'with nothing to change, only the copy at -OutputPath is signed' {
+        if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx not available.'; return }
+        $fx  = New-MsixTestFixture -OutputPath (Join-Path $TestDrive 'same.msix')
+        $out = Join-Path $TestDrive 'copy.msix'
+        Remove-MsixPsf -PackagePath $fx.PackagePath -OutputPath $out -Pfx 'C:\cert.pfx' -PfxPassword $script:Password -Confirm:$false 6>$null
+        $out | Should -Exist
+        Should -Invoke -ModuleName MSIX Invoke-MsixSigning -Times 1 -Exactly -ParameterFilter { $Pfx -eq 'C:\cert.pfx' -and $PackagePath -like '*\msix-copy-*' }
+        Should -Invoke -ModuleName MSIX Invoke-MsixSigning -Times 1 -Exactly
+        # Without -OutputPath there is nothing to sign: the package stays as it is.
+        Remove-MsixPsf -PackagePath $fx.PackagePath -Pfx 'C:\cert.pfx' -PfxPassword $script:Password -Confirm:$false 6>$null
+        Should -Invoke -ModuleName MSIX Invoke-MsixSigning -Times 1 -Exactly
+    }
+
     It 'no mutator calls Invoke-MsixSigning with its own -Pfx' {
         # The one place that knows how to pass the certificate on.
         $direct = foreach ($file in Get-ChildItem -Path (Join-Path $PSScriptRoot '..') -Filter 'MSIX.*.ps1' -File | Where-Object Name -ne 'MSIX.Signing.ps1') {
@@ -164,6 +177,61 @@ Describe 'Without -Pfx the certificate of the package''s publisher signs' -Tag '
         } finally {
             foreach ($cert in $made) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
         }
+    }
+}
+
+# =============================================================================
+# When signtool fails
+# -----------------------------------------------------------------------------
+# One request that the timestamp server missed made the whole change fail. And
+# the message held no more than "An unexpected internal error has occurred":
+# signtool gives the reason as a code in its other output.
+# =============================================================================
+
+Describe 'Invoke-MsixSigning when signtool fails' -Tag 'Signing' {
+
+    BeforeEach {
+        $script:File = Join-Path $TestDrive 'any.msix'
+        Set-Content -LiteralPath $script:File -Value 'x'
+        $script:Runs = 0
+        Mock -ModuleName MSIX Get-MsixToolsRoot { 'C:\tools' }
+        Mock -ModuleName MSIX _MsixGetStoreSigningArgument { '/a' }
+        Mock -ModuleName MSIX Write-MsixLog { }
+        Mock -ModuleName MSIX Start-Sleep { }
+        Mock -ModuleName MSIX Invoke-MsixProcess {
+            $script:Runs++
+            if ($script:Runs -gt $script:Failures) { return [pscustomobject]@{ ExitCode = 0; StdOut = 'ok'; StdErr = '' } }
+            [pscustomobject]@{ ExitCode = 1; StdOut = $script:Out; StdErr = $script:Err }
+        }
+    }
+
+    It 'signs again when the timestamp server missed a request (<Name>)' -ForEach @(
+        @{ Name = 'SignTool';       With = @{} }
+        @{ Name = 'TrustedSigning'; With = @{ TrustedSigningAccount = 'a'; TrustedSigningProfile = 'p'; TrustedSigningEndpoint = 'https://e' } }
+    ) {
+        if ($Name -eq 'TrustedSigning') { $With.TrustedSigningClientDll = $script:File }
+        $script:Failures = 1; $script:Out = 'Number of errors: 1'
+        $script:Err = "SignTool Error: The specified timestamp server either could not be reached or`r`nreturned an invalid response."
+        { Invoke-MsixSigning -PackagePath $script:File @With } | Should -Not -Throw
+        $script:Runs | Should -Be 2
+    }
+
+    It 'gives up when the timestamp server never answers' {
+        $script:Failures = 9; $script:Out = ''
+        $script:Err = 'SignTool Error: The specified timestamp server either could not be reached or returned an invalid response.'
+        { Invoke-MsixSigning -PackagePath $script:File } | Should -Throw '*signtool failed (exit 1)*timestamp server*'
+        $script:Runs | Should -Be 3
+    }
+
+    It 'tries once for any other failure and says what <Code> means' -ForEach @(
+        @{ Code = '0x8007000b'; Number = -2147024885; Reason = 'Publisher' }
+        @{ Code = '0x800708ca'; Number = -2147022646; Reason = 'network' }
+    ) {
+        $script:Failures = 9
+        $script:Out = "Done Adding Additional Store`r`nError information: `"Error: SignerSign() failed.`" ($Number/$Code)"
+        $script:Err = 'SignTool Error: An unexpected internal error has occurred.'
+        { Invoke-MsixSigning -PackagePath $script:File } | Should -Throw "*unexpected internal error*$Code*$Reason*"
+        $script:Runs | Should -Be 1
     }
 }
 

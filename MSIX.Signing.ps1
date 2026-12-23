@@ -1,4 +1,38 @@
-﻿function Invoke-MsixSigning {
+﻿function _MsixInvokeSignTool {
+    # Runs signtool, and again when the timestamp server gave no answer: such a
+    # server misses a request now and then. signtool leaves the file as it was.
+    param(
+        [Parameter(Mandatory)] [string]$FilePath,
+        [Parameter(Mandatory)] [string[]]$ArgumentList
+    )
+    foreach ($wait in 3, 10, 0) {
+        $r = Invoke-MsixProcess -FilePath $FilePath -ArgumentList $ArgumentList
+        if ($r.ExitCode -eq 0 -or -not $wait -or "$($r.StdErr)$($r.StdOut)" -notmatch 'timestamp server') { return $r }
+        Write-MsixLog -Level Warning -Message "The timestamp server gave no answer. Signing again in $wait seconds."
+        Start-Sleep -Seconds $wait
+    }
+}
+
+
+function _MsixGetSignToolDetail {
+    # Why signtool failed. It may say no more than "unexpected internal error"
+    # there, and give the reason as a code in its other output.
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [psobject]$Result)
+    $detail = if ($Result.StdErr) { $Result.StdErr } else { $Result.StdOut }
+    if ("$($Result.StdErr)$($Result.StdOut)" -match '/(0x[0-9a-f]{8})\)') {
+        $code = $Matches[1]
+        $why = switch ($code) {
+            '0x8007000b' { ": usually the subject of the certificate is not the Publisher in the package's manifest" }
+            '0x800708ca' { ': this PC has no network connection, and signing needs the timestamp server' }
+        }
+        $detail = "$("$detail".TrimEnd())`nError code $code$why."
+    }
+    return $detail
+}
+
+
+function Invoke-MsixSigning {
     <#
     .SYNOPSIS
         Signs an MSIX package using one of three signer backends: local
@@ -222,10 +256,9 @@
             }
 
             if ($PSCmdlet.ShouldProcess($fileinfo.FullName, 'Sign with signtool')) {
-                $r = Invoke-MsixProcess -FilePath $signtool -ArgumentList $sigArgs
+                $r = _MsixInvokeSignTool -FilePath $signtool -ArgumentList $sigArgs
                 if ($r.ExitCode -ne 0) {
-                    $detail = if ($r.StdErr) { $r.StdErr } else { $r.StdOut }
-                    throw "signtool failed (exit $($r.ExitCode)): $detail`nCheck: Microsoft-Windows-AppxPackagingOM event log."
+                    throw "signtool failed (exit $($r.ExitCode)): $(_MsixGetSignToolDetail -Result $r)`nCheck: Microsoft-Windows-AppxPackagingOM event log."
                 } else {
                     Write-MsixLog -Level Info -Message "Signed successfully: $($fileinfo.Name)"
                 }
@@ -268,10 +301,9 @@
                              '/dlib', $resolvedDlib, '/dmdf', $metadataPath, $fileinfo.FullName)
 
                 if ($PSCmdlet.ShouldProcess($fileinfo.FullName, 'Sign with signtool (Trusted Signing)')) {
-                    $r = Invoke-MsixProcess -FilePath $signtool -ArgumentList $sigArgs
+                    $r = _MsixInvokeSignTool -FilePath $signtool -ArgumentList $sigArgs
                     if ($r.ExitCode -ne 0) {
-                        $detail = if ($r.StdErr) { $r.StdErr } else { $r.StdOut }
-                        throw "signtool (TrustedSigning) failed (exit $($r.ExitCode)): $detail"
+                        throw "signtool (TrustedSigning) failed (exit $($r.ExitCode)): $(_MsixGetSignToolDetail -Result $r)"
                     } else {
                         Write-MsixLog -Level Info -Message "Signed successfully via Trusted Signing: $($fileinfo.Name)"
                     }
@@ -386,10 +418,9 @@
                              '/tr', $TimestampUrl, '/td', 'sha256', '/fd', 'sha256',
                              $fileinfo.FullName)
                 if ($PSCmdlet.ShouldProcess($fileinfo.FullName, 'Sign with in-process certificate (SignerSignEx)')) {
-                    $r = Invoke-MsixProcess -FilePath $signtool -ArgumentList $sigArgs
+                    $r = _MsixInvokeSignTool -FilePath $signtool -ArgumentList $sigArgs
                     if ($r.ExitCode -ne 0) {
-                        $detail = if ($r.StdErr) { $r.StdErr } else { $r.StdOut }
-                        throw "signtool (SignerSignEx) failed (exit $($r.ExitCode)): $detail`nCheck: Microsoft-Windows-AppxPackagingOM event log."
+                        throw "signtool (SignerSignEx) failed (exit $($r.ExitCode)): $(_MsixGetSignToolDetail -Result $r)`nCheck: Microsoft-Windows-AppxPackagingOM event log."
                     }
                     Write-MsixLog -Level Info -Message "Signed successfully (SignerSignEx, in-process cert, no password on command line): $($fileinfo.Name)"
                 }
@@ -622,6 +653,11 @@ function New-MsixSelfSignedCertificate {
         feed into the sandbox bootstrap to install into LocalMachine\Root +
         TrustedPeople.
 
+        The certificate is made in your own certificate store and removed from
+        it again, with its private key, once the files are there. A copy without
+        the private key stays in Cert:\CurrentUser\CA, where Windows puts one.
+        Use -KeepInStore for a tool that signs with a certificate from the store.
+
     .PARAMETER PackagePath
         The .msix whose Publisher is read to use as the cert Subject.
 
@@ -634,9 +670,17 @@ function New-MsixSelfSignedCertificate {
     .PARAMETER ValidYears
         Cert validity in years (default 1).
 
+    .PARAMETER KeepInStore
+        Leave the certificate and its private key in Cert:\CurrentUser\My.
+
     .EXAMPLE
         $cert = New-MsixSelfSignedCertificate -PackagePath app.msix
         $cert.PfxPath, $cert.CertPath
+
+    .EXAMPLE
+        # Sign the package with it
+        $cert = New-MsixSelfSignedCertificate -PackagePath app.msix -OutputFolder C:\lab\cert
+        Invoke-MsixSigning -PackagePath app.msix -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword
     #>
     [CmdletBinding()]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
@@ -650,7 +694,8 @@ function New-MsixSelfSignedCertificate {
         [string]$PackagePath,
         [string]$OutputFolder,
         [string]$FriendlyName = 'MSIX Debug Self-Signed',
-        [int]$ValidYears = 1
+        [int]$ValidYears = 1,
+        [switch]$KeepInStore
     )
 
     [xml]$manifest = Get-MsixManifest -Path $PackagePath
@@ -666,18 +711,6 @@ function New-MsixSelfSignedCertificate {
     }
     New-Item -Path $OutputFolder -ItemType Directory -Force | Out-Null
 
-    $cert = New-SelfSignedCertificate `
-        -Type CodeSigningCert `
-        -Subject $subject `
-        -KeyUsage DigitalSignature `
-        -FriendlyName $FriendlyName `
-        -CertStoreLocation 'Cert:\CurrentUser\My' `
-        -NotAfter (Get-Date).AddYears($ValidYears) `
-        -TextExtension @(
-            '2.5.29.37={text}1.3.6.1.5.5.7.3.3',   # EKU: Code Signing
-            '2.5.29.19={text}'                     # Basic Constraints: end-entity
-        )
-
     $pfxPath  = Join-Path -Path $OutputFolder -ChildPath 'debug-cert.pfx'
     $cerPath  = Join-Path -Path $OutputFolder -ChildPath 'debug-cert.cer'
     $pwdPlain = [guid]::NewGuid().ToString('N')    # random per-run password
@@ -687,8 +720,29 @@ function New-MsixSelfSignedCertificate {
     # cert) but the hygiene principle is identical regardless of value.
     $pwdPlain = $null
 
-    Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pwdSec | Out-Null
-    Export-Certificate    -Cert $cert -FilePath $cerPath                    | Out-Null
+    $cert = $null
+    try {
+        # Windows can only make one in a certificate store.
+        $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject $subject `
+            -KeyUsage DigitalSignature `
+            -FriendlyName $FriendlyName `
+            -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -NotAfter (Get-Date).AddYears($ValidYears) `
+            -TextExtension @(
+                '2.5.29.37={text}1.3.6.1.5.5.7.3.3',   # EKU: Code Signing
+                '2.5.29.19={text}'                     # Basic Constraints: end-entity
+            )
+        Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pwdSec | Out-Null
+        Export-Certificate    -Cert $cert -FilePath $cerPath                    | Out-Null
+    } finally {
+        if ($cert -and -not $KeepInStore) {
+            # Splatted: CI's check for 5.1 does not know the parameters of the Cert: drive.
+            $remove = @{ LiteralPath = "Cert:\CurrentUser\My\$($cert.Thumbprint)"; DeleteKey = $true; Force = $true; Confirm = $false }
+            Remove-Item @remove
+        }
+    }
 
     Write-MsixLog -Level Info -Message "Cert PFX:  $pfxPath"
     Write-MsixLog -Level Info -Message "Cert CER:  $cerPath"

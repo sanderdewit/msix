@@ -88,7 +88,39 @@ Describe 'Bulk analysis over a real package set' -Tag 'Bulk', 'Integration' {
         $first  = @(Invoke-MsixBulkAnalysis -Path $script:PkgDir -ReportPath $report -WarningAction SilentlyContinue)
         $first.Count | Should -Be 3
         $second = @(Invoke-MsixBulkAnalysis -Path $script:PkgDir -ReportPath $report -Resume -WarningAction SilentlyContinue)
-        $second.Count | Should -Be 0 -Because 'a resumed corpus run must not redo finished packages'
+        @($second | Where-Object { $_.Package -notlike '*corrupt.msix' }).Count | Should -Be 0 -Because 'a resumed corpus run must not redo finished packages'
+    }
+
+    It 'resume analyses a package that failed again, after the new ones, and gives it one row' {
+        # A failed package counted as done for good, also when the cause was
+        # outside the package: a full disk, or a missing tool.
+        $folder = Join-Path $script:Dir 'retry'
+        $null = New-Item -ItemType Directory -Path $folder
+        Copy-Item -LiteralPath (Join-Path $script:PkgDir 'one.msix') -Destination $folder
+        Set-Content -LiteralPath (Join-Path $folder 'a-later.msix') -Value 'not a package yet' -Encoding ascii
+        $report = Join-Path $script:Dir 'retry.csv'
+        $null = Invoke-MsixBulkAnalysis -Path $folder -ReportPath $report -SkipAutoFixPlan 6>$null
+        (Import-Csv -LiteralPath $report | Where-Object Package -like '*a-later.msix').Verdict | Should -Be 'Error'
+
+        Copy-Item -LiteralPath (Join-Path $script:PkgDir 'two.msix') -Destination (Join-Path $folder 'a-later.msix') -Force
+        Copy-Item -LiteralPath (Join-Path $script:PkgDir 'two.msix') -Destination (Join-Path $folder 'new.msix')
+        $rows = @(Invoke-MsixBulkAnalysis -Path $folder -ReportPath $report -Resume -SkipAutoFixPlan 6>$null)
+        @($rows | ForEach-Object { Split-Path -Leaf $_.Package }) | Should -Be 'new.msix', 'a-later.msix'
+
+        $all = @(Import-Csv -LiteralPath $report)
+        @($all | ForEach-Object { Split-Path -Leaf $_.Package }) | Should -Be 'one.msix', 'new.msix', 'a-later.msix'
+        $all.Verdict | Should -Not -Contain 'Error'
+    }
+
+    It 'resume with -First keeps the row of a failed package that is not its turn yet' {
+        $report = Join-Path $script:Dir 'first.csv'
+        $null = Invoke-MsixBulkAnalysis -Path $script:PkgDir -ReportPath $report -SkipAutoFixPlan 6>$null
+        Copy-Item -LiteralPath (Join-Path $script:PkgDir 'one.msix') -Destination (Join-Path $script:PkgDir 'three.msix')
+        try {
+            $rows = @(Invoke-MsixBulkAnalysis -Path $script:PkgDir -ReportPath $report -Resume -First 1 -SkipAutoFixPlan 6>$null)
+        } finally { Remove-Item -LiteralPath (Join-Path $script:PkgDir 'three.msix') }
+        Split-Path -Leaf $rows[0].Package | Should -Be 'three.msix'
+        @(Import-Csv -LiteralPath $report | Where-Object Verdict -eq 'Error').Count | Should -Be 1
     }
 
     It 'honours -First for a smoke run over a large corpus' {

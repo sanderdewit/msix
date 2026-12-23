@@ -56,7 +56,7 @@ your `-AppOptions` contains a startScript/endScript.
 ```powershell
 $start = New-MsixPsfStartScriptConfig -AppId 'App' `
     -ScriptPath 'createshortcut.ps1' `
-    -RunOnce -WaitForScriptToFinish
+    -RunOnce -WaitForScriptToFinish -ExecutionPolicy RemoteSigned
 
 Add-MsixPsfV2 -PackagePath app.msix `
     -Fixups          @() `
@@ -65,23 +65,20 @@ Add-MsixPsfV2 -PackagePath app.msix `
     -Pfx cert.pfx -PfxPassword 'P@ss'
 ```
 
-The script runs under the execution policy of the PC. Windows clients allow no
-scripts by default: the app then starts without the script, and nobody gets a
-message. Give the package a policy of its own with one more option. A policy that
-an administrator set with Group Policy comes first.
-
-```powershell
-    -AppOptions $start, @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }
-```
+`-ExecutionPolicy` gives the scripts of this app a policy of their own. Without it
+they run under the policy of the PC, and Windows clients allow no scripts by
+default: the app then starts without the script, and nobody gets a message. A
+policy that an administrator set with Group Policy comes first.
 
 Switches:
 
 | Switch                  | Effect                                                          |
 |-------------------------|------------------------------------------------------------------|
-| `-RunOnce`              | Marker file in `%LocalAppData%` ensures script runs only once.   |
+| `-RunOnce`              | Runs only at the first start of each version, for each user. A script that fails counts too. |
 | `-WaitForScriptToFinish`| App launch blocks until the script exits.                        |
 | `-RunInVirtualEnvironment` | Run inside the package container (vs. on the host).          |
-| `-StopOnScriptError`    | Abort app launch on non-zero exit.                              |
+| `-ExecutionPolicy`      | `RemoteSigned`, `Unrestricted` or `Bypass`, for all scripts of the app. |
+| `-StopOnScriptError`    | The app does not start when the start script exits with another code than 0, and the user gets a message. Turns `-WaitForScriptToFinish` on. |
 | `-ShowWindow`           | Show the PowerShell host window.                                 |
 | `-Timeout`              | Seconds before giving up.                                        |
 | `-EndScript`            | Returned as `endScript` instead of `startScript`.               |
@@ -90,5 +87,8 @@ Switches:
 
 - `applications[].arguments` is the only way to bake CLI args into a Start menu
   shortcut for an MSIX app — the shortcut itself can't carry them.
-- Sign your bundled scripts (`Set-AuthenticodeSignature`) before adding them
-  via `-AdditionalFiles` if your environment enforces script signing.
+- Where the policy is `AllSigned` no start or end script runs, signed or not: PSF
+  starts it through its own `StartingScriptWrapper.ps1`, which is not signed.
+- PSF itself does not look at the exit code of a script. For
+  `-StopOnScriptError` the module puts its own `StartingScriptWrapper.ps1` in the
+  package, which stops PSF's launcher.

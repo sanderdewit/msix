@@ -71,9 +71,11 @@ $pw = Read-Host -AsSecureString 'New cert PFX password'
 Update-MsixSigner `
     -PackagePath 'C:\drop\App.msix' `
     -Publisher   'CN=New Owner, O=NewCo, C=NL' `
-    -Pfx 'C:\certs\newco.pfx' -PfxPassword $pw `
-    -OutputPath  'C:\drop\App-reowned.msix'
+    -Pfx 'C:\certs\newco.pfx' -PfxPassword $pw
 ```
+
+It changes the package itself. A file name that holds the old publisher id gets
+the new one.
 
 The cmdlet asserts the cert Subject matches the new Publisher before signing
 (prevents "publisher mismatch" install failures).
@@ -169,14 +171,13 @@ Lets users invoke the packaged app by short name from cmd or pwsh
 $pw = Read-Host -AsSecureString
 Add-MsixAlias `
     -PackagePath 'C:\drop\App.msix' `
-    -AppId       'App' `
-    -ExecutableName 'mytool.exe' `
+    -AppIds      'App' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
     -OutputPath  'C:\drop\App-alias.msix'
 ```
 
-After install, `where mytool.exe` resolves to
-`%LOCALAPPDATA%\Microsoft\WindowsApps\mytool.exe`.
+The alias has the name of the app's program. After install, `where mytool.exe`
+resolves to `%LOCALAPPDATA%\Microsoft\WindowsApps\mytool.exe`.
 
 ---
 
@@ -273,7 +274,6 @@ Add-MsixFirewallRule `
     -Direction   'in' `
     -Protocol    'TCP' `
     -LocalPort   '8443' `
-    -Description 'App HTTPS listener' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
     -OutputPath  'C:\drop\App-fw.msix'
 ```
@@ -378,6 +378,35 @@ Invoke-MsixAutoFix -PackagePath 'C:\drop\App.msix' `
     -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw
 ```
 
+To let someone else review the fixes first, write them to a file. It holds the
+commands with their arguments, and which package they are for:
+
+```powershell
+$auto = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
+$plan = New-MsixRemediationPlan -PackagePath 'C:\drop\App.msix' `
+    -Findings $report.Findings -AppliedFixes $auto.Plan
+Export-MsixRemediationPlan -Plan $plan -Path 'C:\drop\App.plan.yaml'
+
+# After the review: gives the same package as AutoFix
+$plan = Import-MsixRemediationPlan -Path 'C:\drop\App.plan.yaml'
+Invoke-MsixRemediationPlan -Plan $plan -PackagePath 'C:\drop\App.msix' `
+    -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
+    -OutputPath 'C:\drop\App-autofixed.msix'
+```
+
+`Invoke-MsixAutoFixLoop` repeats the analysis and the fixes until there is
+nothing left to do. On a test PC it can also run the app after every pass, and
+stop when a Process Monitor trace shows no new failures. Start PowerShell as
+administrator for that, on a PC that trusts the certificate and does not have
+the app:
+
+```powershell
+Invoke-MsixAutoFixLoop -PackagePath 'C:\drop\App.msix' `
+    -StopOn NoNewFixes,NoRegressions -CaptureTrace `
+    -Pfx 'C:\certs\cert.pfx' -PfxPassword $pw `
+    -OutputPath 'C:\drop\App-autofixed.msix'
+```
+
 ---
 
 ## 12. Sign with Azure Trusted Signing (production)
@@ -405,19 +434,16 @@ in a finally block. Auth flows via the Azure CLI session.
 For HSM-backed certs in an Azure Key Vault.
 
 ```powershell
-$svcSecret = Read-Host -AsSecureString 'Service principal client secret'
 Invoke-MsixSigning `
     -PackagePath 'C:\drop\App.msix' `
     -Signer AzureSignTool `
     -KeyVaultUrl 'https://prod-vault.vault.azure.net' `
-    -KeyVaultCertificate 'msix-prod-cert' `
-    -KeyVaultTenantId '00000000-0000-0000-0000-000000000000' `
-    -KeyVaultClientId '11111111-2222-3333-4444-555555555555' `
-    -KeyVaultClientSecret $svcSecret
+    -KeyVaultCertificate 'msix-prod-cert'
 ```
 
-The client secret is held as a SecureString and decrypted only at the
-signtool CLI boundary (BSTR + ZeroFreeBSTR).
+The module takes no client secret. AzureSignTool signs in itself: with a managed
+identity, your `az login`, or the `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and
+`AZURE_CLIENT_SECRET` variables that a build agent sets.
 
 ---
 
@@ -427,20 +453,17 @@ For dev / sandbox workflows where you need a quick signed package without
 involving real signing infrastructure.
 
 ```powershell
-$cert = New-MsixSelfSignedCertificate `
-    -Subject 'CN=Lab Test, O=Lab, C=NL' `
-    -OutputPath 'C:\lab\cert\'
+# A certificate for the package's own publisher, as a .pfx and a .cer file
+$cert = New-MsixSelfSignedCertificate -PackagePath 'C:\drop\App.msix' -OutputFolder 'C:\lab\cert'
+Invoke-MsixSigning -PackagePath 'C:\drop\App.msix' -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword
 
-# Update the package Publisher to match the cert
-Update-MsixSigner `
-    -PackagePath 'C:\drop\App.msix' `
-    -Publisher   'CN=Lab Test, O=Lab, C=NL' `
-    -Pfx $cert.PfxPath -PfxPassword $cert.Password `
-    -OutputPath  'C:\drop\App-lab.msix'
-
-# Launch a Windows Sandbox session with the package preloaded + DebugView running
-Invoke-MsixSelfSign -PackagePath 'C:\drop\App-lab.msix'
+# Start Windows Sandbox: it trusts the certificate and installs the package
+Start-MsixSandbox -DropFolder 'C:\drop' -PackageName 'App.msix' -CertPath $cert.CertPath
 ```
+
+`Start-MsixSandbox -AutoSign` does all three. The private key does not stay in your
+certificate store, unless you add `-KeepInStore`. A copy of the certificate without
+it does, in `Cert:\CurrentUser\CA`.
 
 ---
 
@@ -451,12 +474,12 @@ in CI gates ("does this build change anything in the manifest?").
 
 ```powershell
 $diff = Compare-MsixPackage `
-    -ReferencePath 'C:\drop\App-v1.msix' `
-    -DifferencePath 'C:\drop\App-v2.msix'
+    -LeftPath  'C:\drop\App-v1.msix' `
+    -RightPath 'C:\drop\App-v2.msix'
 
 $diff.HasChanges
 $diff.ManifestChanges | Format-Table
-$diff.FileChanges     | Format-Table Status, Path, ReferenceSize, DifferenceSize
+$diff.FileChanges     | Format-Table Status, Path, LeftSize, RightSize
 $diff.SigningChanges  | Format-Table
 ```
 
@@ -472,11 +495,10 @@ Generate an Azure Virtual Desktop App Attach image.
 # Requires admin + Hyper-V
 New-MsixAppAttachImage `
     -PackagePath 'C:\drop\App.msix' `
-    -OutputPath  'C:\appattach\App.vhdx' `
-    -Format VHDX
+    -OutputPath  'C:\appattach\App.vhdx'
 ```
 
-CIM format is also supported (`-Format CIM`). Mount/dismount with
+CIM format is also supported (`-FileType cim`). Mount/dismount with
 `Mount-MsixAppAttachImage` / `Dismount-MsixAppAttachImage`.
 
 ---
@@ -543,7 +565,7 @@ New-MsixStandardScript -Name CreateShortcut `
 Add-MsixStandardScript -PackagePath app.msix -AppId 'App' `
     -Name CreateShortcut `
     -Parameters @{ DisplayName = 'Contoso Expenses'; Target = 'contosoexpenses.exe' } `
-    -RunOnce -WaitForScriptToFinish `
+    -RunOnce -WaitForScriptToFinish -ExecutionPolicy RemoteSigned `
     -Pfx cert.pfx -PfxPassword $pw
 
 # 3) Sign an arbitrary .ps1 you wrote yourself (same cert as the package)
@@ -574,9 +596,10 @@ Bundled templates (`Get-MsixStandardScript | Select-Object Name, Description`):
 > `Invoke-MsixPipeline` with `Signing.Skip = $true` to produce an unsigned
 > package for review before the final sign-off.
 
-> **Execution policy:** Windows clients allow no scripts by default, and the
-> script then does not run. Give the package a policy of its own:
-> `Add-MsixPsfV2 -PackagePath app.msix -Fixups @() -AppOptions @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }`.
+> **Execution policy:** Windows clients allow no scripts by default. Without
+> `-ExecutionPolicy` the script then does not run, and the app starts without it.
+> `RemoteSigned` gives the scripts of this app a policy of their own. A policy that
+> an administrator set with Group Policy comes first.
 
 ---
 
@@ -752,7 +775,8 @@ Add-MsixRuntimeDependency -PackagePath app.msix `
 
 # Find apps that still haul their own runtime
 Get-MsixBundledRuntime -PackagePath app.msix
-# ...and let autofix strip + rewire them (explicit identity required):
+# ...and let autofix strip + rewire them (explicit identity required). Not for
+# Python: an app starts its private Python by path.
 $report = Invoke-MsixInvestigation -PackagePath app.msix
 Invoke-MsixAutoFixFromAnalysis -Report $report `
     -DeduplicateBundledRuntime `

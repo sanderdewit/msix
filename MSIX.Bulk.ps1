@@ -61,6 +61,8 @@ function Invoke-MsixBulkAnalysis {
 
     .PARAMETER Resume
         Skip packages already present in -ReportPath. Requires -ReportPath.
+        A package with the verdict Error is analysed again, after the packages
+        that are not in the report yet, and gets a new row.
 
     .PARAMETER SkipAutoFixPlan
         Do not ask the planner what it would fix. Faster, but every package with
@@ -125,21 +127,45 @@ function Invoke-MsixBulkAnalysis {
     if (-not $packages) { throw "No .msix files found under: $($Path -join ', ')" }
 
     # ── Resume: which are already recorded? ───────────────────────────────
-    $done = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $done     = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $failed   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $recorded = @()
     if ($Resume -and (Test-Path -LiteralPath $ReportPath)) {
         try {
-            foreach ($row in @(Import-Csv -LiteralPath $ReportPath)) {
-                if ($row.Package) { [void]$done.Add($row.Package) }
+            $recorded = @(Import-Csv -LiteralPath $ReportPath)
+            foreach ($row in $recorded) {
+                if (-not $row.Package) { continue }
+                if ($row.Verdict -eq 'Error') { [void]$failed.Add($row.Package) } else { [void]$done.Add($row.Package) }
             }
-            Write-MsixLog -Level Info -Message "Resuming: $($done.Count) package(s) already recorded in '$ReportPath'."
+            $failed.ExceptWith($done)
+            Write-MsixLog -Level Info -Message "Resuming: $($done.Count) package(s) already recorded in '$ReportPath', and $($failed.Count) that failed and are analysed again."
         } catch {
             Write-MsixLog -Level Warning -Message "Could not read '$ReportPath' to resume ($($_.Exception.Message)); starting from the beginning."
         }
     }
 
-    $queue = @($packages | Where-Object { -not $done.Contains($_) })
+    $queue = @(
+        $packages | Where-Object { -not $done.Contains($_) -and -not $failed.Contains($_) }
+        $packages | Where-Object { $failed.Contains($_) }
+    )
     if ($PSBoundParameters.ContainsKey('First') -and $First -gt 0) {
         $queue = @($queue | Select-Object -First $First)
+    }
+
+    # One row per package: the old row of a package that is analysed again goes.
+    $retry = @($queue | Where-Object { $failed.Contains($_) })
+    if ($retry) {
+        try {
+            $keep = @($recorded | Where-Object { $_.Package -notin $retry })
+            if ($keep) {
+                $keep | Export-Csv -LiteralPath "$ReportPath.new" -NoTypeInformation -Encoding UTF8 -WhatIf:$false -Confirm:$false
+                Move-Item -LiteralPath "$ReportPath.new" -Destination $ReportPath -Force -WhatIf:$false -Confirm:$false
+            } else {
+                Remove-Item -LiteralPath $ReportPath -Force -WhatIf:$false -Confirm:$false
+            }
+        } catch {
+            Write-MsixLog -Level Warning -Message "Could not take the old rows out of '$ReportPath' ($($_.Exception.Message)); a package that is analysed again has two rows."
+        }
     }
 
     Write-MsixLog -Level Info -Message "Bulk analysis: $($queue.Count) package(s) to process ($($packages.Count) found, $($done.Count) already done)."

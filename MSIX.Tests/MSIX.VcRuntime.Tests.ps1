@@ -820,6 +820,30 @@ Describe 'Add-MsixVcRuntimeBundle: MFC, OpenMP and helper programs (MakeAppx moc
     }
 }
 
+Describe 'The VC++ runtime that PSF''s own files need' -Tag 'VcRuntime' {
+    # Without it the app starts, none of its fixups load, and nobody gets a
+    # message (seen in Windows Sandbox).
+
+    It '<Name>' -ForEach @(
+        @{ Name = 'a runtime that the package does not hold is reported'; Files = @{}; Dependency = ''; Expected = '\[Warning\] The PSF fixups need msvcp140\.dll, vcruntime140\.dll, and the package does not hold them' }
+        @{ Name = 'the runtime of another architecture does not count';   Files = @{ 'App\msvcp140.dll' = 'x86'; 'App\vcruntime140.dll' = 'x86' }; Dependency = ''; Expected = '\[Warning\] The PSF fixups need msvcp140\.dll, vcruntime140\.dll' }
+        @{ Name = 'a runtime in the package is enough';                   Files = @{ 'App\msvcp140.dll' = 'x64'; 'VFS\SystemX64\VCRUNTIME140.dll' = 'x64' }; Dependency = ''; Expected = $null }
+        @{ Name = 'Microsoft''s framework package is enough';             Files = @{}; Dependency = 'Microsoft.VCLibs.140.00.UWPDesktop'; Expected = $null }
+        @{ Name = 'a fixup that needs no runtime is fine';                Fixup = 'TraceFixup64.dll'; Imports = 'KERNEL32.dll'; Files = @{}; Dependency = ''; Expected = $null }
+        @{ Name = 'a debug build of PSF is reported as such';             Imports = 'VCRUNTIME140D.dll', 'MSVCP140.dll'; Files = @{}; Dependency = ''; Expected = '\[Warning\] These PSF files are a debug build' }
+    ) {
+        $root = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $fixup = if ($Fixup) { $Fixup } else { 'FileRedirectionFixup64.dll' }
+        $imports = if ($Imports) { $Imports } else { 'KERNEL32.dll', 'MSVCP140.dll', 'VCRUNTIME140.dll' }
+        Add-TestFile -Root $root -Path "App\$fixup" -Bytes (New-TestPe -Imports $imports)
+        Add-TestFile -Root $root -Path 'App\PsfLauncher64.exe' -Bytes (New-TestPe -Imports 'VCRUNTIME140.dll')
+        foreach ($path in $Files.Keys) { Add-TestFile -Root $root -Path $path -Bytes (New-TestPe -Machine $Files[$path]) }
+        [xml]$manifest = '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Dependencies><PackageDependency Name="{0}" /></Dependencies></Package>' -f $Dependency
+        $log = & (Get-Module MSIX) { param($w, $f, $m) _MsixTestPsfRuntime -Workspace $w -PsfFile $f -Manifest $m } $root @("App\$fixup", 'App\PsfLauncher64.exe') $manifest 6>&1 | Out-String -Width 4096
+        if ($Expected) { $log | Should -Match $Expected } else { $log | Should -BeNullOrEmpty }
+    }
+}
+
 Describe 'Add-MsixVcRuntimeBundle on a real package' -Tag 'VcRuntime', 'Integration' {
 
     BeforeAll {
@@ -851,6 +875,13 @@ Describe 'Add-MsixVcRuntimeBundle on a real package' -Tag 'VcRuntime', 'Integrat
             $entries | Should -Contain "VFS/ProgramFilesX64/App/$n"
         }
         @($entries | Where-Object { $_ -match '(?i)(ucrtbased|vcruntime140d)\.dll$' }).Count | Should -Be 0
+    }
+
+    It 'gives a package at -OutputPath when nothing is missing as well' {
+        $fx  = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'vc0-base.msix') -Files @{ Path = 'VFS\ProgramFilesX64\App\app.exe'; Bytes = (New-TestPe -Imports 'KERNEL32.dll') }
+        $out = Join-Path $script:Dir 'vc0.msix'
+        Add-MsixVcRuntimeBundle -PackagePath $fx.PackagePath -SourceFolder $script:Dir -OutputPath $out -SkipSigning 6>$null | Should -BeNullOrEmpty
+        (Get-FileHash -LiteralPath $out).Hash | Should -Be (Get-FileHash -LiteralPath $fx.PackagePath).Hash
     }
 
     It 'bundles MFC with its runtime chain and a helper program''s own copy; a re-scan finds nothing missing' {

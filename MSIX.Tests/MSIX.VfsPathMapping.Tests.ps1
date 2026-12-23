@@ -220,6 +220,25 @@ Describe 'Scanners report only files that are in the package' -Tag 'Heuristics' 
     }
 }
 
+Describe 'COM classes that only a 32-bit installer registers' -Tag 'Heuristics' {
+
+    It 'are found where such an installer writes them: Classes\WOW6432Node\CLSID' {
+        $ws = Join-Path $TestDrive 'ws32'
+        New-TestFile -Root $ws -Files 'VFS\ProgramFilesX86\App\old.dll'
+        New-TestHive -Path (Join-Path $ws 'Registry.dat') -Keys @{
+            "$script:Classes\WOW6432Node\CLSID\{33334444-5555-6666-7777-000000000001}\InProcServer32" = @{ '' = '[{ProgramFilesX86}]\App\old.dll'; 'ThreadingModel' = 'Both' }
+            "$script:Classes\*\shellex\ContextMenuHandlers\OldMenu" = @{ '' = '{33334444-5555-6666-7777-000000000001}' }
+        }
+        $class = @(Get-MsixComServerEntry -PackagePath 'C:\nope.msix' -WorkspacePath $ws)
+        $class.Clsid          | Should -Be '{33334444-5555-6666-7777-000000000001}'
+        $class.VfsDllPath     | Should -Be 'VFS\ProgramFilesX86\App\old.dll'
+        $class.ThreadingModel | Should -Be 'Both'
+
+        $menu = @(Get-MsixShellContextMenuEntry -PackagePath 'C:\nope.msix' -WorkspacePath $ws)
+        $menu.VfsDllPath | Should -Be 'VFS\ProgramFilesX86\App\old.dll'
+    }
+}
+
 Describe 'Auto-fix stages skip an entry whose file is not in the package, with a warning' -Tag 'AutoFix' {
 
     It 'shell handlers: an unresolved entry is warned about, a resolved one is declared' {

@@ -220,7 +220,7 @@ function Invoke-MsixContainerCommand {
         Override Application Id. Defaults to the first one in the manifest.
         .EXAMPLE
         # Run a command inside an installed package's container
-        Invoke-MsixContainerCommand -PackageFamilyName 'App_abc123' -Command { Get-ChildItem $env:LOCALAPPDATA }
+        Invoke-MsixContainerCommand -PackageName 'Contoso.App' -Command 'powershell.exe'
 
     #>
     [CmdletBinding()]

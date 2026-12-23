@@ -101,8 +101,7 @@ Describe 'Atomic pack-sign-move enforced in heuristic mutators (issues #34 + #37
         'Remove-MsixUninstallerArtifact',
         'Remove-MsixUpdaterArtifact',
         'Remove-MsixShellRegistryArtifact',
-        # Issue #40: additional mutators routed through _MsixMutatePackage.
-        'Add-MsixSplashScreen',
+        # Issue #40: additional mutator routed through _MsixMutatePackage.
         'Update-MsixPackageVersion'
     ) | ForEach-Object { @{ Fn = $_ } }
 

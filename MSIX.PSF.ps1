@@ -350,8 +350,8 @@ function New-MsixPsfStartScriptConfig {
 
         The script runs under the execution policy of the PC. Windows clients
         allow no scripts by default: the app then starts without it, and nobody
-        gets a message. See the last example for a policy of the package's own.
-        A policy that an administrator set with Group Policy comes first.
+        gets a message. -ExecutionPolicy gives the app a policy of its own. A
+        policy that an administrator set with Group Policy comes first.
 
         See https://learn.microsoft.com/en-us/windows/msix/psf/create-shortcut-with-script-package-support-framework
 
@@ -377,10 +377,25 @@ function New-MsixPsfStartScriptConfig {
         If true, the application start blocks until the script exits.
 
     .PARAMETER StopOnScriptError
-        If true, application launch is aborted when the script returns non-zero.
+        If true, the app does not start when the script returns another exit
+        code than 0, and the user gets a message. Turns -WaitForScriptToFinish
+        on. For a start script only.
+
+        A script that the execution policy does not allow never runs, so it
+        cannot stop the app: use -ExecutionPolicy as well. With -RunOnce, PSF
+        counts a failed script as run: the next start skips it, and the app
+        starts.
 
     .PARAMETER Timeout
         Seconds to wait for the script before giving up. 0 = no timeout.
+
+    .PARAMETER ExecutionPolicy
+        The PowerShell execution policy for the scripts of this Application.
+        RemoteSigned is enough for a script in the package. Without this
+        parameter the policy of the PC applies.
+
+        There is no AllSigned: PSF starts every script through a script of its
+        own, and that one is not signed.
 
     .PARAMETER EndScript
         If specified, returned as endScript instead of startScript.
@@ -391,7 +406,8 @@ function New-MsixPsfStartScriptConfig {
     .EXAMPLE
         # Pre-launch shortcut creation, blocking until finished
         $opt = New-MsixPsfStartScriptConfig -AppId 'App' `
-            -ScriptPath 'createshortcut.ps1' -RunOnce -WaitForScriptToFinish
+            -ScriptPath 'createshortcut.ps1' -RunOnce -WaitForScriptToFinish `
+            -ExecutionPolicy RemoteSigned
         Add-MsixPsfV2 -PackagePath app.msix `
             -Fixups @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' ) `
             -AppOptions @($opt) `
@@ -400,13 +416,15 @@ function New-MsixPsfStartScriptConfig {
 
     .EXAMPLE
         # Post-exit cleanup
-        New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'cleanup.ps1' -EndScript
+        New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'cleanup.ps1' -EndScript `
+            -ExecutionPolicy RemoteSigned
 
     .EXAMPLE
-        # A start script that also runs where the PC allows no scripts
-        Add-MsixPsfV2 -PackagePath app.msix -Fixups @() `
-            -AppOptions (New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'setup.ps1'),
-                        @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' } `
+        # A script that also runs where the PC allows no scripts, and without
+        # which the app must not start
+        $opt = New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'setup.ps1' `
+            -ExecutionPolicy RemoteSigned -StopOnScriptError
+        Add-MsixPsfV2 -PackagePath app.msix -Fixups @() -AppOptions $opt `
             -AdditionalFiles 'C:\src\setup.ps1' -Pfx cert.pfx -PfxPassword $pw
     #>
     [OutputType([hashtable])]
@@ -423,18 +441,26 @@ function New-MsixPsfStartScriptConfig {
         [switch]$WaitForScriptToFinish,
         [switch]$StopOnScriptError,
         [int]$Timeout = 0,
+        [ValidateSet('RemoteSigned', 'Unrestricted', 'Bypass')]
+        [string]$ExecutionPolicy,
         [switch]$EndScript
     )
+    if ($StopOnScriptError -and $EndScript) {
+        Write-MsixLog -Level Warning -Message "StopOnScriptError does nothing for the end script '$ScriptPath': it runs after the app."
+    } elseif ($StopOnScriptError -and $RunOnce) {
+        Write-MsixLog -Level Warning -Message "PSF counts the start script '$ScriptPath' as run when it fails too. With RunOnce and StopOnScriptError the app therefore stops once, and starts without the script the next time."
+    }
     $script = [ordered]@{
         scriptPath              = $ScriptPath
         runInVirtualEnvironment = [bool]$RunInVirtualEnvironment
         runOnce                 = [bool]$RunOnce
         showWindow              = [bool]$ShowWindow
-        waitForScriptToFinish   = [bool]$WaitForScriptToFinish
+        waitForScriptToFinish   = [bool]($WaitForScriptToFinish -or $StopOnScriptError)
         stopOnScriptError       = [bool]$StopOnScriptError
     }
-    if ($ScriptArguments) { $script['scriptArguments'] = $ScriptArguments }
-    if ($Timeout -gt 0)   { $script['timeout']         = $Timeout }
+    if ($ScriptArguments) { $script['scriptArguments']     = $ScriptArguments }
+    if ($Timeout -gt 0)   { $script['timeout']             = $Timeout }
+    if ($ExecutionPolicy) { $script['scriptExecutionMode'] = "-ExecutionPolicy $ExecutionPolicy" }
 
     return @{
         appId  = $AppId
@@ -726,6 +752,42 @@ function _MsixConvertToPsfFixup {
     return $Fixup
 }
 
+function _MsixMovePsfScriptSetting {
+    <#
+    Moves two settings of a script to where PSF reads them: the Application.
+    New-MsixPsfStartScriptConfig gives them with the script. Versions before
+    0.75.10 left stopOnScriptError there in config.json, where PSF ignores it.
+
+    -Existing: the entry comes from the package, so a setting that starts to
+    work now gets a warning, and one the Application already has stays.
+    #>
+    param(
+        [Parameter(Mandatory)] [System.Collections.IDictionary]$Entry,
+        [switch]$Existing
+    )
+    foreach ($kind in 'startScript', 'endScript') {
+        $block = $Entry[$kind]
+        if ($block -isnot [System.Collections.IDictionary]) { continue }
+        foreach ($key in 'scriptExecutionMode', 'stopOnScriptError') {
+            $value = $block[$key]
+            if ($null -eq $value) { continue }
+            $block.Remove($key)
+            # PSF has no stopOnScriptError for an end script.
+            if ($key -eq 'stopOnScriptError' -and $kind -eq 'endScript') { continue }
+            if ($Existing) {
+                if (-not $value -or $null -ne $Entry[$key]) { continue }
+                Write-MsixLog -Level Warning -Message "Application '$($Entry['id'])' had $key in its $kind, where PSF does not read it. It is moved to the right place, so it starts to work now: test the app again."
+            }
+            $Entry[$key] = $value
+        }
+    }
+    $start = $Entry['startScript']
+    if ($Entry['stopOnScriptError'] -and $start -is [System.Collections.IDictionary] -and $start['waitForScriptToFinish'] -eq $false) {
+        Write-MsixLog -Level Warning -Message "Application '$($Entry['id'])': PSF does not start an app with stopOnScriptError and without waitForScriptToFinish. Waiting for the start script is turned on."
+        $start['waitForScriptToFinish'] = $true
+    }
+}
+
 function _MsixMergePsfFixup {
     # The fixups of one process, with one entry per DLL.
     param([AllowNull()] [object[]]$Old, [AllowNull()] [object[]]$New)
@@ -749,7 +811,9 @@ function _MsixBuildPsfConfig {
     -Config stays, including settings this module does not know.
 
     -App holds one object per Application PSF starts: Id, and Executable, the
-    program's package-relative path.
+    program's package-relative path. Their programs get every fixup without a
+    'process'. One with a 'process' is for the programs that this expression
+    matches; as in PSF, the first expression that matches a program counts.
     #>
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
     param(
@@ -765,7 +829,11 @@ function _MsixBuildPsfConfig {
     if ($existing) { foreach ($key in @($existing.Keys)) { $result[$key] = $existing[$key] } }
 
     $entries = [System.Collections.Generic.List[object]]::new()
-    foreach ($entry in @($result['applications'])) { if ($null -ne $entry) { $entries.Add($entry) } }
+    foreach ($entry in @($result['applications'])) {
+        if ($null -eq $entry) { continue }
+        _MsixMovePsfScriptSetting -Entry $entry -Existing
+        $entries.Add($entry)
+    }
     $processes = [System.Collections.Generic.List[object]]::new()
     foreach ($process in @($result['processes'])) {
         if ($null -eq $process) { continue }
@@ -782,7 +850,22 @@ function _MsixBuildPsfConfig {
         }
         $processes.Add($process)
     }
-    $newFixups = @(foreach ($fixup in @($Fixups)) { if ($null -ne $fixup) { _MsixConvertToPsfFixup -Fixup (_MsixConvertToNode -Value $fixup) } })
+    $forAll = [System.Collections.Generic.List[object]]::new()
+    $named  = [System.Collections.Generic.List[object]]::new()     # one per 'process': Pattern and Fixups
+    foreach ($fixup in @($Fixups)) {
+        if ($null -eq $fixup) { continue }
+        $fixup = _MsixConvertToNode -Value $fixup
+        $pattern = [string]$fixup['process']
+        if (-not $pattern) { $forAll.Add((_MsixConvertToPsfFixup -Fixup $fixup)); continue }
+        $group = $named | Where-Object { $_.Pattern -ceq $pattern } | Select-Object -First 1
+        if (-not $group) {
+            $group = [pscustomobject]@{ Pattern = $pattern; Fixups = [System.Collections.Generic.List[object]]::new() }
+            $named.Add($group)
+        }
+        $fixup.Remove('process')
+        # Without a DLL it says that these programs get no fixups.
+        if ($fixup['dll']) { $group.Fixups.Add((_MsixConvertToPsfFixup -Fixup $fixup)) }
+    }
 
     # ── applications[]: what the launcher starts, and how ─────────────────
     foreach ($item in $App) {
@@ -817,11 +900,20 @@ function _MsixBuildPsfConfig {
             $entry[$key] = _MsixConvertToNode -Value $option[$key]
         }
     }
+    foreach ($entry in $entries) { _MsixMovePsfScriptSetting -Entry $entry }
 
     # ── processes[]: which fixups load in which program ───────────────────
-    foreach ($item in $App) {
-        $name  = ((([string]$item.Executable) -split '[\\/]')[-1]) -replace '\.[^.]*$', ''
-        $own   = _MsixEscapePsfProcessName -Name $name
+    # First the Applications' programs, by name; then each 'process', for the
+    # other programs of the app.
+    $targets = @(foreach ($item in $App) {
+        $name = ((([string]$item.Executable) -split '[\\/]')[-1]) -replace '\.[^.]*$', ''
+        @{ Name = $name; Own = _MsixEscapePsfProcessName -Name $name; Fixups = $forAll }
+    }) + @(foreach ($group in $named) { @{ Name = $group.Pattern; Own = $group.Pattern; Fixups = @() } })
+    foreach ($target in $targets) {
+        $name  = $target.Name
+        $own   = $target.Own
+        $group = $named | Where-Object { _MsixTestPsfProcessPattern -Pattern $_.Pattern -Name $name } | Select-Object -First 1
+        $newFixups = @($target.Fixups) + @(if ($group) { $group.Fixups })
         $match = -1
         for ($i = 0; $i -lt $processes.Count; $i++) {
             if (_MsixTestPsfProcessPattern -Pattern $processes[$i]['executable'] -Name $name) { $match = $i; break }
@@ -857,6 +949,8 @@ function New-MsixPsfConfig {
         Every Application with an Executable gets an applications[] entry and a
         processes[] entry with all -Fixups. PSF uses one fixups[] entry per DLL,
         so several fixups for the same DLL are merged into one.
+
+        A fixup with a 'process' is for other programs: see Add-MsixPsfV2.
     .PARAMETER AppOptions
         Hashtables produced by New-MsixPsfArgument and New-MsixPsfStartScriptConfig.
         Each is merged into the matching application entry by AppId.
@@ -891,6 +985,85 @@ function New-MsixPsfConfig {
 
 #region --- PSF injection ---------------------------------------------------
 
+# Written to the package as StartingScriptWrapper.ps1 when an Application has
+# stopOnScriptError. PSF's launcher ignores the exit code of a script (its
+# StartProcess returns success for any), so this wrapper stops the launcher.
+# ASCII only: Windows PowerShell reads a file without a byte-order mark as ANSI.
+$script:PsfStopOnErrorWrapper = @'
+# The msix PowerShell module put this file here in place of the one of PSF.
+# PSF's launcher runs the start and end scripts of the app through it, and does
+# not look at the exit code. When a start script fails and config.json has
+# stopOnScriptError for the app, this file stops the launcher, so that the app
+# does not start, and tells the user.
+param([Parameter(Mandatory = $true)] [string]$ScriptPathAndArguments)
+
+try {
+    Invoke-Expression $ScriptPathAndArguments
+    $code = $LASTEXITCODE
+} catch {
+    Write-Host $_.Exception.Message
+    $code = 774     # ERROR_ERRORS_ENCOUNTERED, as in PSF's own file
+}
+if (-not $code) { exit 0 }
+
+try {
+    $config = Get-Content -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $names = @($config.applications | Where-Object { $_.stopOnScriptError -and $_.startScript } |
+        ForEach-Object { ($_.startScript.scriptPath -split '[\\/]')[-1] } |
+        Where-Object { $ScriptPathAndArguments.Contains($_) })
+    if ($names.Count -eq 0) { exit $code }
+
+    $self = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID"
+    $launcher = Get-Process -Id $self.ParentProcessId
+    if ($launcher.Name -notlike 'PsfLauncher*') { exit $code }
+    Stop-Process -Id $launcher.Id -Force
+
+    if ($config.enableReportError -ne $false) {
+        $text = "The app did not start, because its start script '$($names[0])' failed with exit code $code."
+        $null = (New-Object -ComObject WScript.Shell).Popup($text, 300, 'Package Support Framework', 16)
+    }
+} catch {
+    Write-Host $_.Exception.Message
+}
+exit $code
+'@
+
+function _MsixTestPsfRuntime {
+    <#
+    Warns when PSF files in an unpacked package import Visual C++ runtime DLLs
+    that the package does not hold. The launcher starts the app without them,
+    but a fixup that needs them does not load, and nobody gets a message.
+    Get-MsixVcRuntimeReference reads every program and DLL in the package; this
+    reads the PSF files only.
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$Workspace,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$PsfFile,
+        [Parameter(Mandatory)] [xml]$Manifest
+    )
+    # Microsoft's framework package with these DLLs.
+    if ($Manifest.SelectSingleNode("//*[local-name()='PackageDependency' and @Name='Microsoft.VCLibs.140.00.UWPDesktop']")) { return }
+
+    $missing = @{}     # 'x64|msvcp140.dll' -> msvcp140.dll
+    foreach ($file in @($PsfFile | Where-Object { $_ -like '*Fixup*.dll' })) {
+        $path = Join-Path -Path $Workspace -ChildPath $file
+        $names = @(_GetPeImports -Path $path | ForEach-Object { "$_".ToLowerInvariant() } | Where-Object { $script:KnownVcRuntimeDlls -contains $_ })
+        if ($names.Count -eq 0) { continue }
+        $architecture = _GetPeArchitecture -Path $path
+        foreach ($name in $names) { $missing["$architecture|$name"] = $name }
+    }
+    if ($missing.Count -eq 0) { return }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Workspace -Recurse -File -Filter '*.dll' -ErrorAction SilentlyContinue)) {
+        if ($missing.Values -contains $file.Name) { $missing.Remove("$(_GetPeArchitecture -Path $file.FullName)|$($file.Name.ToLowerInvariant())") }
+    }
+    $names = @($missing.Values | Sort-Object -Unique)
+    if (@($names | Where-Object { $script:DebugVcRuntimeDlls -contains $_ }).Count -gt 0) {
+        Write-MsixLog -Level Warning -Message "These PSF files are a debug build: their fixups load only on a PC with Visual Studio. Install-MsixPsfBinary -Force gets the release build."
+    } elseif ($names.Count -gt 0) {
+        Write-MsixLog -Level Warning -Message "The PSF fixups need $($names -join ', '), and the package does not hold them. On a PC without the Visual C++ redistributable the app starts without its fixups, and nobody gets a message. Add-MsixVcRuntimeBundle adds these files."
+    }
+}
+
 function Add-MsixPsfV2 {
     <#
     .SYNOPSIS
@@ -904,7 +1077,8 @@ function Add-MsixPsfV2 {
         Every Application with an Executable gets its own launcher, 32-bit or
         64-bit to match its program. The PSF files go next to the programs, or
         in the package root when the programs are in different folders or the
-        app has a config.json of its own (PSF would read that one). In a
+        app has a config.json of its own (PSF would read that one). Only
+        PsfRunDll32.exe and PsfRunDll64.exe always go in the root. In a
         package with several Applications, a Chromium-based one is left out
         with a warning: PSF breaks the start of such a program.
 
@@ -913,11 +1087,21 @@ function Add-MsixPsfV2 {
         working directory per Application Id. Where both have a value, the new
         one is used.
 
+        PSF's fixups need the Visual C++ runtime. Without it the app starts
+        without its fixups, so a warning says when the package does not hold
+        it. Add-MsixVcRuntimeBundle adds it.
+
     .PARAMETER PackagePath
         Path to the .msix file to modify (modified in-place).
 
     .PARAMETER Fixups
         One or more fixup config hashtables from New-MsixPsf*Config helpers.
+        They load in the program of every Application.
+
+        For another program that the app starts, add its name without .exe as
+        'process': $fixup['process'] = 'helper'. PSF reads it as a regular
+        expression for the whole name. The first expression that matches a
+        program decides which of these fixups it gets.
 
     .PARAMETER PsfSourcePath
         Override the folder containing PSF binaries (PsfLauncher*.exe, etc.).
@@ -932,7 +1116,7 @@ function Add-MsixPsfV2 {
         New-MsixPsfStartScriptConfig. Merged into the matching application
         entry in config.json by AppId. Another setting of PSF's launcher goes in
         a hashtable with the Application's id, such as
-        @{ id = 'App'; scriptExecutionMode = '-ExecutionPolicy RemoteSigned' }.
+        @{ id = 'App'; terminateChildren = $true }.
 
     .PARAMETER AdditionalFiles
         Extra files to copy into the package before repack, next to the first
@@ -978,7 +1162,8 @@ function Add-MsixPsfV2 {
         # Start-script flow: copy the script in via -AdditionalFiles and
         # bind it through New-MsixPsfStartScriptConfig
         $script = New-MsixPsfStartScriptConfig -AppId 'App' `
-            -ScriptPath 'createshortcut.ps1' -RunOnce -WaitForScriptToFinish
+            -ScriptPath 'createshortcut.ps1' -RunOnce -WaitForScriptToFinish `
+            -ExecutionPolicy RemoteSigned
         $fixup  = New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log'
         Add-MsixPsfV2 -PackagePath app.msix -Fixups @($fixup) `
             -AppOptions @($script) `
@@ -1064,9 +1249,23 @@ function Add-MsixPsfV2 {
             $psfFiles[($app.Launcher -replace '[^\\]*$', '') + "PsfRuntime$bits.dll"] = "PsfRuntime$bits.dll"
         }
         $programBits = @($layout.Apps | ForEach-Object { $_.Bits } | Sort-Object -Unique)
+        $named = @($Fixups | Where-Object { $_ -and $_['process'] -and $_['dll'] } | ForEach-Object { [string]$_['process'] } | Select-Object -Unique)
+        if ($named.Count -gt 0) {
+            # The other programs that get fixups may need the other build of PSF.
+            $programs = @(Get-ChildItem -LiteralPath $workspace -Recurse -File -Filter '*.exe' -ErrorAction SilentlyContinue)
+            foreach ($pattern in $named) {
+                $hits = @($programs | Where-Object { _MsixTestPsfProcessPattern -Pattern $pattern -Name $_.BaseName })
+                if ($hits.Count -eq 0) { Write-MsixLog -Level Warning -Message "No program in the package has a name that matches '$pattern', so the fixups for it do nothing." }
+                $programBits += @($hits | ForEach-Object { _MsixGetPsfBitness -Path $_.FullName -RelativePath $_.FullName.Substring($workspace.Length + 1) -PackageArchitecture $layout.Architecture })
+            }
+            $programBits = @($programBits | Sort-Object -Unique)
+        }
         foreach ($bits in $programBits) {
             $psfFiles["${psfPrefix}PsfRuntime$bits.dll"] = "PsfRuntime$bits.dll"
-            $psfFiles["${psfPrefix}PsfRunDll$bits.exe"]  = "PsfRunDll$bits.exe"
+            # Through this file a 64-bit program starts a 32-bit one, and the
+            # other way round. It belongs in the package root: a copy in another
+            # folder is started by its name alone, and Windows does not find it.
+            $psfFiles["PsfRunDll$bits.exe"] = "PsfRunDll$bits.exe"
         }
         foreach ($name in @($psfFiles.Values | Sort-Object -Unique)) {
             if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath $name) -PathType Leaf) { continue }
@@ -1095,12 +1294,17 @@ function Add-MsixPsfV2 {
                       -WorkingDirectory $WorkingDirectory -AppOptions $AppOptions
         if ($programBits -contains 32) { _MsixAddPsf32BitRule -Config $config }
         $hasScript = $false
+        $stopsOnError = $false
         foreach ($app in $layout.Apps) {
             $entry = $config['applications'] | Where-Object { $_['id'] -eq $app.Id } | Select-Object -First 1
             foreach ($kind in 'startScript', 'endScript') {
                 $block = $entry[$kind]
                 if (-not $block -or -not $block['scriptPath']) { continue }
                 $hasScript = $true
+                if ($kind -eq 'startScript' -and $entry['stopOnScriptError']) { $stopsOnError = $true }
+                if (-not $entry['scriptExecutionMode']) {
+                    Write-MsixLog -Level Warning -Message "The $kind of Application '$($app.Id)' runs only on PCs that allow scripts. Windows clients do not by default: the app then starts without it, and nobody gets a message. New-MsixPsfStartScriptConfig -ExecutionPolicy RemoteSigned lets it run."
+                }
                 $block['scriptPath'] = _MsixResolvePsfScriptPath -Workspace $workspace -ScriptPath $block['scriptPath'] `
                     -WorkingDirectory $entry['workingDirectory'] -PackageFile $extraFiles `
                     -Folder $programFolder, (_MsixGetPsfProgramFolder -Executable $app.Executable -Default $layout.Folder)
@@ -1110,8 +1314,9 @@ function Add-MsixPsfV2 {
         $configJson = $config | ConvertTo-Json -Depth 15
         _MsixAssertPsfConfig -Json $configJson
 
-        # The launcher runs every script through this wrapper.
-        if ($hasScript) {
+        # The launcher runs every script through this wrapper. PSF's own does not
+        # stop the app when a script fails; that needs the module's, written below.
+        if ($hasScript -and -not $stopsOnError) {
             if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath 'StartingScriptWrapper.ps1') -PathType Leaf) {
                 $psfFiles["${psfPrefix}StartingScriptWrapper.ps1"] = 'StartingScriptWrapper.ps1'
             } else {
@@ -1123,20 +1328,26 @@ function Add-MsixPsfV2 {
         # They keep the 32/64 in their name. config.json says 'X.dll', and PSF
         # looks for that name at the package root only; the name it looks for in
         # every folder is X32.dll or X64.dll.
-        $oldFixups = [System.Collections.Generic.List[string]]::new()
+        $oldFiles = [System.Collections.Generic.List[string]]::new()
         $fixupBases = @($config['processes'] | ForEach-Object { $_['fixups'] } | Where-Object { $_ } |
             ForEach-Object { _MsixGetPsfFixupBaseName -Dll $_['dll'] } | Sort-Object -Unique)
         foreach ($base in $fixupBases) {
             foreach ($bits in $programBits) {
                 if (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll") -PathType Leaf) {
                     $psfFiles["$psfPrefix$base$bits.dll"] = "$base$bits.dll"
-                    $oldFixups.Add("$psfPrefix$base.dll")
+                    # Module versions before 0.75.7 dropped the 32/64. At the package root PSF would still load that copy first.
+                    $oldFiles.Add("$psfPrefix$base.dll")
                 } elseif (Test-Path -LiteralPath (Join-Path -Path $PsfSourcePath -ChildPath "$base.dll") -PathType Leaf) {
                     $psfFiles["$psfPrefix$base.dll"] = "$base.dll"
                 } else {
                     Write-MsixLog -Level Warning -Message "Fixup DLL not found: $(Join-Path -Path $PsfSourcePath -ChildPath "$base$bits.dll")"
                 }
             }
+        }
+
+        if ($psfPrefix) {
+            # Module versions before 0.75.10 put these next to the program.
+            foreach ($name in @($psfFiles.Values | Where-Object { $_ -like 'PsfRunDll*' })) { $oldFiles.Add("$psfPrefix$name") }
         }
 
         $names = "Application $(@($layout.Apps | ForEach-Object { "'$($_.Id)'" }) -join ', ')"
@@ -1149,10 +1360,12 @@ function Add-MsixPsfV2 {
                       -Destination (Join-Path -Path $workspace -ChildPath $target) -Force -Confirm:$false
             Write-MsixLog -Level Debug -Message "Copied: $target"
         }
-        foreach ($old in $oldFixups) {
-            # Module versions before 0.75.7 dropped the 32/64. At the package root PSF would still load that copy first.
+        foreach ($old in $oldFiles) {
             $path = Join-Path -Path $workspace -ChildPath $old
             if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -Confirm:$false }
+        }
+        if ($stopsOnError) {
+            _MsixWriteUtf8 -Path (Join-Path -Path $workspace -ChildPath "${psfPrefix}StartingScriptWrapper.ps1") -Text $script:PsfStopOnErrorWrapper
         }
         foreach ($extra in $extraSources) {
             Copy-Item -LiteralPath $extra -Destination ([IO.Path]::Combine($workspace, $programFolder)) -Force -Confirm:$false
@@ -1194,6 +1407,8 @@ function Add-MsixPsfV2 {
             # AppExecutionAlias stage).
         }
         if ($newApps.Count -gt 0) { Save-MsixManifest -Manifest $manifest -Path "$workspace\AppxManifest.xml" }
+
+        _MsixTestPsfRuntime -Workspace $workspace -PsfFile @($psfFiles.Keys) -Manifest $manifest
 
         # --- Atomic repack-sign-move (issue #40) ---
         # Pack to a scratch path, sign at scratch, Move-Item to the target
@@ -1396,6 +1611,7 @@ function _MsixGetPsfLayout {
       Apps        one object per Application to run through PSF: Node, Id,
                   Executable (the real program, package-relative), Launcher
                   (the PSF launcher it already has, or $null) and Bits
+      Architecture  the package's ProcessorArchitecture
       Folder      the package folder for config.json and new PSF files ('' = root)
       Config      the PSF config.json the package already has, parsed, or $null
       ConfigPath  the full path of that file, or $null
@@ -1484,10 +1700,11 @@ function _MsixGetPsfLayout {
     }
 
     return [pscustomobject]@{
-        Apps       = $apps.ToArray()
-        Folder     = $folder
-        Config     = if ($existing) { $existing.Config } else { $null }
-        ConfigPath = if ($existing) { $existing.Path }   else { $null }
+        Apps         = $apps.ToArray()
+        Architecture = $architecture
+        Folder       = $folder
+        Config       = if ($existing) { $existing.Config } else { $null }
+        ConfigPath   = if ($existing) { $existing.Path }   else { $null }
     }
 }
 
@@ -1715,7 +1932,7 @@ function Remove-MsixPsf {
         $null when the package carries no PSF.
 
     .LINK
-        https://github.com/microsoft/MSIX-PackageSupportFramework
+        https://github.com/TimMangan/MSIX-PackageSupportFramework
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '',
         Justification = 'ShouldProcess is invoked inside _MsixMutatePackage; PSSA cannot trace it through the scriptblock dispatch (issue #40).')]

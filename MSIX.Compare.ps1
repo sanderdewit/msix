@@ -178,7 +178,9 @@ function Compare-MsixPackage {
         Regexes of file relative paths to ignore in the file diff. Default
         is '\\AppxBlockMap', '\\\[Content_Types\]', '\\AppxSignature' --
         package metadata that changes on every rebuild and is rarely
-        interesting.
+        interesting. A pattern can start with a backslash (a file or folder
+        with this name, also in the root of the package) or with ^ (the start
+        of the path).
 
     .OUTPUTS
         [pscustomobject] with:
@@ -228,13 +230,10 @@ function Compare-MsixPackage {
 
         $manifestChanges = _ComparePackageManifest -LeftManifest $leftManifest -RightManifest $rightManifest
 
-        $fileChanges = _CompareFileSets -LeftRoot $leftWs -RightRoot $rightWs
-        if ($ExcludePathPattern) {
-            $fileChanges = $fileChanges | Where-Object {
-                $row = $_
-                ($ExcludePathPattern | Where-Object { $row.Path -match $_ }).Count -eq 0
-            }
-        }
+        $fileChanges = @(_CompareFileSets -LeftRoot $leftWs -RightRoot $rightWs | ForEach-Object { $_ } | Where-Object {
+            $path = $_.Path
+            -not @($ExcludePathPattern | Where-Object { $_ -and ($path -match $_ -or "\$path" -match $_) })
+        })
 
         # Signing state
         $sigL = Get-AuthenticodeSignature -FilePath $LeftPath

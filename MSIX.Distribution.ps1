@@ -681,7 +681,7 @@ function _MsixBuildRegistryContent {
                     foreach ($valName in $values.Keys) {
                         $val = $values[$valName]
                         if ($val -is [int] -or $val -is [uint32] -or $val -is [long]) {
-                            _MsixOfflineSetValueDword -Key $key -Name $valName -Value ([uint32]$val)
+                            _MsixOfflineSetValueDword -Key $key -Name $valName -Value $val
                         } else {
                             _MsixOfflineSetValueString -Key $key -Name $valName -Value ([string]$val)
                         }

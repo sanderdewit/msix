@@ -166,7 +166,9 @@ function New-MsixFinding {
         [pscustomobject] PSTypeName 'MsixFinding'.
         .EXAMPLE
         # Construct a finding by hand (e.g. from a custom scanner)
-        New-MsixFinding -Area Registry -Title 'Run key found' -Severity Warning
+        New-MsixFinding -Category RunKey -Severity Warning `
+            -Symptom 'The app starts with Windows through a Run key.' `
+            -Recommendation 'Add-MsixStartupTask'
 
     #>
     [CmdletBinding()]
@@ -241,8 +243,8 @@ function Add-MsixEvidence {
         The same finding object (for fluent chaining: New-MsixFinding ...
         | Add-MsixEvidence ...).
         .EXAMPLE
-        # Attach a captured log as evidence to a finding
-        $finding | Add-MsixEvidence -Kind Log -Path .\procmon.csv
+        # Process Monitor saw it as well
+        $finding | Add-MsixEvidence -Source procmon -Properties @{ Path = 'C:\ProgramData\App\app.log'; Result = 'ACCESS DENIED' }
 
     #>
     [CmdletBinding()]
@@ -319,7 +321,7 @@ function ConvertTo-MsixFinding {
         [pscustomobject] PSTypeName 'MsixFinding'.
         .EXAMPLE
         # Normalize raw scanner output into finding objects
-        $raw | ConvertTo-MsixFinding -Area Shell
+        $raw | ConvertTo-MsixFinding -Source heuristic
 
     #>
     [CmdletBinding()]

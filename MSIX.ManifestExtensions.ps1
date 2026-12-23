@@ -1721,13 +1721,25 @@ function _MsixGetComThreadingModel {
 function Add-MsixComServerExtension {
     <#
     .SYNOPSIS
-        Declares COM in-process server(s) in the manifest (com:Extension,
-        windows.comServer) so they are activatable across the package boundary.
+        Declares COM in-process server(s) in the manifest (com4:Extension,
+        windows.comServer) for the programs in the package.
 
     .DESCRIPTION
-        Adds com:InProcessServer entries for each CLSID supplied inside the
-        Application's <Extensions> node. The DLL must exist in the package as a
+        Adds a com4:InProcessServer entry for each CLSID supplied to the
+        package's <Extensions> node. The DLL must exist in the package as a
         VFS-relative path. Idempotent — already-declared CLSIDs are silently skipped.
+
+        Only the programs in the package can use such a class. A program outside
+        it gets "access denied" (0x80070005): Windows does not let it load a DLL
+        from the package. A class for other programs needs a server that runs in
+        a process of its own. For Explorer, Add-MsixLegacyContextMenu and
+        Add-MsixShellHandlerExtension declare one.
+
+        A class works inside the package without this declaration too when
+        Registry.dat has it in the key where the program looks: Classes\CLSID for a
+        64-bit program, Classes\WOW6432Node\CLSID for a 32-bit one (in an x86
+        package both). With the declaration it does not matter in which of these
+        keys the class is.
 
         The manifest schema accepts only a .dll here, so a server in another
         kind of file (.ocx, .ax) cannot be declared this way.
@@ -1735,10 +1747,6 @@ function Add-MsixComServerExtension {
         Windows knows these entries from build 20348 on (Windows Server 2022,
         Windows 11) and ignores them in a package made for an older version.
         MaxVersionTested is raised automatically.
-
-        Use this for COM servers that need to be activated by code OUTSIDE the
-        package. COM servers self-activated by the app's own processes work via
-        registry virtualization and generally do not need explicit declaration.
 
     .PARAMETER AppId
         Id of the Application element to extend.
@@ -1864,7 +1872,7 @@ function Add-MsixComServerExtension {
             # package installs, but the class is not registered.
             Set-MsixManifestMaxVersionTested -Manifest $M -MinBuild 20348
 
-            # Required for COM servers exposed to callers outside the package.
+            # windows.comServer is an extension for full-trust packages.
             $null = _MsixAddManifestCapability -Manifest $M -Name 'runFullTrust'
         } else {
             Write-MsixLog -Level Info -Message 'No new COM servers to declare (all already present).'

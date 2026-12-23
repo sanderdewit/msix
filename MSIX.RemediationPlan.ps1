@@ -218,13 +218,25 @@ function New-MsixRemediationPlan {
         that change a package. Example:
           @{ Cmdlet = 'Add-MsixPsfV2'; Args = @{ WorkingDirectory = 'VFS\...' } }
 
+        Or the Plan that Invoke-MsixAutoFixFromAnalysis returns, with or without
+        -DryRun. Its DeduplicateBundledRuntime stage is left out, with a
+        warning: no command of the module removes a bundled runtime by itself.
+
     .OUTPUTS
         [pscustomobject] with PSTypeName 'MsixRemediationPlan'.
-        .EXAMPLE
+
+    .EXAMPLE
         # A plan with one step, written to a file for review
         New-MsixRemediationPlan -PackagePath app.msix -AppliedFixes @{
             Cmdlet = 'Add-MsixCapability'; Args = @{ Names = 'internetClient' }
         } | ForEach-Object { Export-MsixRemediationPlan -Plan $_ -Path plan.yaml }
+
+    .EXAMPLE
+        # What AutoFix would do, for someone else to approve
+        $report = Get-MsixCompatibilityReport -PackagePath app.msix
+        $auto   = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
+        $plan   = New-MsixRemediationPlan -PackagePath app.msix -Findings $report.Findings -AppliedFixes $auto.Plan
+        Export-MsixRemediationPlan -Plan $plan -Path plan.yaml
 
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -232,7 +244,7 @@ function New-MsixRemediationPlan {
     param(
         [Parameter(Mandatory)] [string]$PackagePath,
         [object[]]$Findings    = @(),
-        [hashtable[]]$AppliedFixes = @()
+        [object[]]$AppliedFixes = @()
     )
 
     [xml]$manifest = Get-MsixManifest -Path $PackagePath
@@ -253,7 +265,18 @@ function New-MsixRemediationPlan {
         }
     })
 
-    $fixSummaries = @($AppliedFixes | Where-Object { $_ } | ForEach-Object {
+    $steps = @(foreach ($fix in @($AppliedFixes | Where-Object { $_ })) {
+        if (-not $fix.Stage) { $fix; continue }
+        # A stage of AutoFix's plan. Half a stage can break the app, so it is
+        # kept as a whole or not at all.
+        try {
+            foreach ($step in $fix.Steps) { $null = _MsixGetStepCommand -Name $step.Cmdlet -Step "Stage '$($fix.Stage)'" }
+            $fix.Steps
+        } catch {
+            Write-MsixLog -Level Warning -Message "The remediation plan does not contain AutoFix's stage '$($fix.Stage)', which no command of the module can repeat. Run it with Invoke-MsixAutoFixFromAnalysis."
+        }
+    })
+    $fixSummaries = @($steps | ForEach-Object {
         [pscustomobject][ordered]@{
             cmdlet = [string]$_.Cmdlet
             args   = if ($_.Args) { $_.Args } else { @{} }
@@ -302,7 +325,8 @@ function Export-MsixRemediationPlan {
         Destination file (e.g. .\remediation.yaml). UTF-8 without BOM.
 
     .EXAMPLE
-        $plan = New-MsixRemediationPlan -PackagePath app.msix -AppliedFixes $stages
+        $auto = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun
+        $plan = New-MsixRemediationPlan -PackagePath app.msix -AppliedFixes $auto.Plan
         Export-MsixRemediationPlan -Plan $plan -Path .\app-remediation.yaml
     #>
     [CmdletBinding(SupportsShouldProcess)]

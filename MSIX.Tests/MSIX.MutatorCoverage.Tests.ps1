@@ -119,6 +119,18 @@ Describe 'Manifest mutators from the coverage allowlist (real package)' -Tag 'In
         }
     }
 
+    Context 'Add-MsixSplashScreen' {
+        It 'warns that PSF has no splash screen, and leaves the package as it is' {
+            $fx   = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'splash-base.msix')
+            $out  = Join-Path $script:Dir 'splash.msix'
+            $hash = (Get-FileHash -LiteralPath $fx.PackagePath).Hash
+            $log  = Add-MsixSplashScreen -PackagePath $fx.PackagePath -ImagePath 'C:\nope.png' -AppId 'App' -OutputPath $out -SkipSigning 6>&1 | Out-String -Width 4096
+            $log | Should -Match '\[Warning\].*has no splash screen'
+            (Get-FileHash -LiteralPath $fx.PackagePath).Hash | Should -Be $hash
+            (Get-FileHash -LiteralPath $out).Hash            | Should -Be $hash -Because 'the next step of a script expects a package there'
+        }
+    }
+
     Context 'Set-MsixBrandMetadata' {
         It 'rewrites the package display metadata' {
             $fx  = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'brand-base.msix')
@@ -149,17 +161,30 @@ Describe 'Manifest mutators from the coverage allowlist (real package)' -Tag 'In
             $fx = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'signer-base.msix')
             $cert = New-MsixSelfSignedCertificate -PackagePath $fx.PackagePath
             try {
+                # Every call left a certificate with its private key in the user's store.
+                "Cert:\CurrentUser\My\$($cert.Thumbprint)" | Should -Not -Exist
                 { Update-MsixSigner -PackagePath $fx.PackagePath -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword } |
                     Should -Not -Throw
                 (Get-AuthenticodeSignature -LiteralPath $fx.PackagePath).SignerCertificate |
                     Should -Not -BeNullOrEmpty
             } finally {
-                # Every run left its certificate, with the private key, in the store.
-                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue
                 $certDir = Split-Path -Path $cert.PfxPath -Parent
                 if (Test-Path -LiteralPath $certDir) { Remove-Item -LiteralPath $certDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }
+    }
+}
+
+Describe 'New-MsixSelfSignedCertificate -KeepInStore' -Tag 'Signing' {
+
+    It 'leaves the certificate and its private key in the user''s store' {
+        $manifest = Join-Path $TestDrive 'AppxManifest.xml'
+        Set-Content -LiteralPath $manifest -Value '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="Keep" Publisher="CN=Msix Keep Test" Version="1.0.0.0" /></Package>'
+        $cert = New-MsixSelfSignedCertificate -PackagePath $manifest -OutputFolder (Join-Path $TestDrive 'cert') -KeepInStore
+        $path = "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+        try {
+            (Get-Item -LiteralPath $path).HasPrivateKey | Should -BeTrue
+        } finally { Remove-Item -Path $path -DeleteKey -ErrorAction SilentlyContinue }
     }
 }
 
@@ -219,26 +244,6 @@ Describe 'PSF-dependent mutators from the coverage allowlist (real package + PSF
             $out = Join-Path $script:Dir 'trace.msix'
             { Add-MsixDiagnosticTrace -PackagePath $fx.PackagePath -OutputPath $out -SkipSigning } |
                 Should -Not -Throw
-            Test-Path -LiteralPath $out | Should -BeTrue
-        }
-    }
-
-    Context 'Add-MsixSplashScreen' {
-        It 'adds the splash image + PSF config entry to a PSF-enabled package' {
-            # Add-MsixSplashScreen wires the splash through the PSF launcher
-            # config, so it requires a package that already carries config.json.
-            $fx   = New-MsixTestFixture -OutputPath (Join-Path $script:Dir 'splash-base.msix')
-            $psf  = Join-Path $script:Dir 'splash-psf.msix'
-            $out  = Join-Path $script:Dir 'splash.msix'
-            $png  = Join-Path $script:Dir 'splash.png'
-            [IO.File]::WriteAllBytes($png, $script:MsixFixturePngBytes)
-            $ps1  = Join-Path $script:Dir 'splash-setup.ps1'
-            Set-Content -LiteralPath $ps1 -Value 'exit 0'
-            $frf = New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/App/' -Patterns '.*\.log'
-            Add-MsixPsfV2 -PackagePath $fx.PackagePath -Fixups @($frf) -OutputPath $psf -SkipSigning `
-                -AppOptions @(New-MsixPsfStartScriptConfig -AppId 'App' -ScriptPath 'splash-setup.ps1') -AdditionalFiles $ps1
-            { Add-MsixSplashScreen -PackagePath $psf -ImagePath $png -AppId 'App' `
-                  -OutputPath $out -SkipSigning } | Should -Not -Throw
             Test-Path -LiteralPath $out | Should -BeTrue
         }
     }

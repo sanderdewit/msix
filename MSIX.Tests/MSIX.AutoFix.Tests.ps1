@@ -284,6 +284,71 @@ Describe 'AutoFix lets the app write in its own folder' -Tag 'Integration' {
     }
 }
 
+Describe 'Invoke-MsixAutoFixFromAnalysis -VcRuntimeSourceFolder' -Tag 'AutoFix' {
+    # PSF's fixups need the VC++ runtime too. It went into the package before
+    # PSF did, or not at all when only PSF needed it.
+
+    It '<Name>' -ForEach @(
+        @{ Name = 'bundles it after PSF, for the app and PSF at once'; Findings = 'VcRuntime'; Fixups = 1; Expected = 'InjectPsf', 'BundleVcRuntimes' }
+        @{ Name = 'bundles it for PSF alone';                          Findings = @();         Fixups = 1; Expected = 'InjectPsf', 'BundleVcRuntimes' }
+        @{ Name = 'bundles it for the app alone';                      Findings = 'VcRuntime'; Fixups = 0; Expected = 'BundleVcRuntimes' }
+        @{ Name = 'bundles it for the PSF of a plugin folder';         Findings = 'PluginDirectory'; Fixups = 0; Expected = 'PluginDirectory', 'BundleVcRuntimes'
+           With = @{ LegacyPluginFix = $true } }
+        @{ Name = 'bundles it for the PSF that sets JAVA_HOME';        Findings = 'BundledRuntime';  Fixups = 0; Expected = 'DeduplicateBundledRuntime', 'BundleVcRuntimes'
+           With = @{ DeduplicateBundledRuntime = $true; RuntimeFrameworkName = 'Contoso.Java'; RuntimeFrameworkMinVersion = '1.0.0.0'; RuntimeFrameworkPublisher = 'CN=Contoso' } }
+        @{ Name = 'does nothing when nothing needs it';                Findings = @();         Fixups = 0; Expected = $null }
+    ) {
+        if (-not $With) { $With = @{} }
+        $java = [pscustomobject]@{ Kind = 'Java'; RuntimeRoot = 'App\jre'; CanAutoFix = $true; Blocker = $null }
+        $report = [pscustomobject]@{
+            PackagePath     = 'C:\nope.msix'
+            Findings        = @($Findings | ForEach-Object { [pscustomobject]@{ Severity = 'Warning'; Category = $_; Symptom = 'x'; Recommendation = 'y'; Evidence = 'vcruntime140.dll'; AppId = $null; RuntimeEntries = $java } })
+            SuggestedFixups = @(if ($Fixups) { New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' })
+        }
+        $r = Invoke-MsixAutoFixFromAnalysis -Report $report -DryRun -VcRuntimeSourceFolder 'C:\redist' @With 6>$null
+        @($r.Plan | ForEach-Object { $_.Stage }) | Should -Be @($Expected | Where-Object { $_ })
+    }
+}
+
+Describe 'Invoke-MsixAutoFixFromAnalysis returns one object, and a package at -OutputPath' -Tag 'AutoFix' {
+
+    BeforeAll {
+        $script:In = Join-Path $TestDrive 'in.msix'
+        Set-Content -LiteralPath $script:In -Value 'the package'
+    }
+
+    It 'with a stage whose command returns something' {
+        Mock -ModuleName MSIX Add-MsixVcRuntimeBundle { [pscustomobject]@{ PackagePath = $PackagePath; Bundled = 'vcruntime140.dll' } }
+        $report = [pscustomobject]@{ PackagePath = $script:In; SuggestedFixups = @(); Findings = @(
+            [pscustomobject]@{ Severity = 'Warning'; Category = 'VcRuntime'; Symptom = 'x'; Recommendation = 'y'; Evidence = 'vcruntime140.dll'; AppId = $null }) }
+        $r = @(Invoke-MsixAutoFixFromAnalysis -Report $report -VcRuntimeSourceFolder 'C:\redist' -OutputPath (Join-Path $TestDrive 'one.msix') -SkipSigning -Confirm:$false 6>$null)
+        $r.Count         | Should -Be 1
+        $r[0].Plan.Stage | Should -Be 'BundleVcRuntimes'
+        Should -Invoke -ModuleName MSIX Add-MsixVcRuntimeBundle -Times 1 -Exactly
+    }
+
+    It 'also Invoke-MsixAutoFix' {
+        Mock -ModuleName MSIX Add-MsixVcRuntimeBundle { [pscustomobject]@{ PackagePath = $PackagePath; Bundled = 'vcruntime140.dll' } }
+        Mock -ModuleName MSIX _MsixSignPackage { }
+        $r = @(Invoke-MsixAutoFix -PackagePath $script:In -VcRuntimeSourceFolder 'C:\redist' -OutputPath (Join-Path $TestDrive 'two.msix') -Confirm:$false 6>$null)
+        $r.Count     | Should -Be 1
+        $r[0].Stages | Should -Be 'Recommended:BundleVcRuntimes'
+    }
+
+    It 'when there is nothing to fix' {
+        # The next step looked for a file that nobody had written.
+        $out = Join-Path $TestDrive 'nothing.msix'
+        $report = [pscustomobject]@{ PackagePath = $script:In; Findings = @(); SuggestedFixups = @() }
+        (Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath $out -SkipSigning -Confirm:$false 6>$null).PackagePath | Should -Be $out
+        Get-Content -LiteralPath $out | Should -Be 'the package'
+
+        $preview = Join-Path $TestDrive 'preview.msix'
+        $null = Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath $preview -DryRun 6>$null
+        $null = Invoke-MsixAutoFixFromAnalysis -Report $report -OutputPath $preview -SkipSigning -WhatIf 6>$null
+        $preview | Should -Not -Exist
+    }
+}
+
 Describe 'Invoke-MsixAutoFixFromAnalysis: StripLegacyShellRegistry stage' -Tag 'AutoFix' {
 
     It 'Remove-MsixShellRegistryArtifact is exported' {

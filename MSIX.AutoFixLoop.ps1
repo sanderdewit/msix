@@ -11,8 +11,9 @@
 #     2. Invoke-MsixAutoFixFromAnalysis -DryRun to produce a plan.
 #     3. Stop if the plan is empty (NoNewFixes).
 #     4. Apply the plan (no sign yet).
-#     5. If -CaptureTrace: run Invoke-MsixProcMonCapture and compare via
-#        Compare-MsixTrace; stop if Introduced==0 (NoRegressions).
+#     5. If -CaptureTrace: install the changed package, trace it with
+#        Invoke-MsixProcMonCapture, remove it again, and compare the failures of
+#        its programs via Compare-MsixTrace; stop if Introduced==0 (NoRegressions).
 #     6. Loop.
 #
 #   After all passes: sign exactly once.
@@ -21,6 +22,47 @@
 # are written under $env:TEMP\msix-autofix-loop-<guid>\ so operators can
 # post-mortem any pass.
 # =============================================================================
+
+
+function _MsixTraceChangedPackage {
+    # A Process Monitor trace of the app in this package: installs a signed copy
+    # for the current user, starts the app, and removes the package again.
+    #
+    # Not when the app is installed already. Windows would start that version,
+    # and removing it would delete the data of whoever uses it.
+    param(
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [Parameter(Mandatory)] [string]$OutputPml,
+        [Parameter(Mandatory)] [int]$DurationSeconds,
+        [string]$Pfx,
+        [SecureString]$PfxPassword
+    )
+    [xml]$manifest = Get-MsixManifest -Path $PackagePath
+    $identity = $manifest.Package.Identity
+    if (-not $identity) { throw "Cannot resolve package identity from '$PackagePath'." }
+    $firstApp = @($manifest.Package.Applications.Application | Where-Object { $null -ne $_ }) | Select-Object -First 1
+    if (-not $firstApp) { throw "Cannot resolve an Application Id from '$PackagePath'." }
+    $familyName = '{0}_{1}' -f $identity.Name, (Get-MsixPublisherId -Publisher $identity.Publisher)
+
+    $find = { Get-AppxPackage -Name $identity.Name -ErrorAction Stop | Where-Object { $_.PackageFamilyName -eq $familyName } }
+    if (& $find) { throw "'$familyName' is installed on this PC already, so the changed package can't be. Use a PC without it, or remove it first." }
+
+    $copy = [IO.Path]::ChangeExtension($OutputPml, '.msix')
+    try {
+        Copy-Item -LiteralPath $PackagePath -Destination $copy -Force -ErrorAction Stop
+        _MsixSignPackage -PackagePath $copy -Pfx $Pfx -PfxPassword $PfxPassword
+        Add-AppxPackage -Path $copy -ErrorAction Stop
+        $null = Invoke-MsixProcMonCapture -PackageFamilyName $familyName -AppId $firstApp.GetAttribute('Id') `
+            -OutputPml $OutputPml -DurationSeconds $DurationSeconds
+    } finally {
+        try {
+            & $find | Remove-AppxPackage -ErrorAction Stop
+        } catch {
+            Write-MsixLog -Level Warning -Message "'$familyName' of this pass is still installed on this PC. Remove it: $($_.Exception.Message)"
+        }
+        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force }
+    }
+}
 
 
 function Invoke-MsixAutoFixLoop {
@@ -37,8 +79,8 @@ function Invoke-MsixAutoFixLoop {
           NoNewFixes    — the planner has nothing left to do, or only stages
                           it already applied in an earlier pass (stable).
           NoRegressions — Compare-MsixTrace shows no newly-introduced failures
-                          (only meaningful when -CaptureTrace is set; requires
-                          Procmon to be available via Initialize-MsixToolchain).
+                          (only with -CaptureTrace; requires Procmon to be
+                          available via Initialize-MsixToolchain).
 
         Both stop conditions can be combined in -StopOn. The package is signed
         exactly once at the end of the last pass (unless -SkipSigning is set).
@@ -63,19 +105,30 @@ function Invoke-MsixAutoFixLoop {
         One or more stop conditions:
           NoNewFixes    — stop when the planner has nothing new to apply.
           NoRegressions — stop when Compare-MsixTrace detects no introduced
-                          failures relative to the previous pass.
-        Default: NoNewFixes.
+                          failures relative to the previous pass. A trace in
+                          which the app did not run does not count.
+        Default: NoNewFixes. The loop always ends when there is nothing new to
+        apply, because the package does not change any more.
 
     .PARAMETER MinConfidence
         Confidence floor forwarded to Invoke-MsixAutoFixFromAnalysis (default 0.85).
 
     .PARAMETER CaptureTrace
-        When set, each pass installs the package in the MSIX Sandbox, captures
-        a ProcMon trace, and feeds it into Compare-MsixTrace for the
-        NoRegressions stop condition. Requires Hyper-V + Sandbox + ProcMon.
+        After each pass, install the changed package on THIS PC, start the app,
+        record its failures with Process Monitor and remove the package again.
+        For -StopOn NoRegressions, which compares the failures of the package's
+        own programs with those of the pass before; without it this switch does
+        nothing.
+
+        Use a test PC, in a PowerShell that runs as administrator (Process
+        Monitor loads a driver). The PC must trust the signing certificate, so
+        -SkipSigning is not possible. A pass has no trace, and a warning says
+        why, when the package can't be installed or the app is on the PC
+        already.
 
     .PARAMETER TraceDurationSeconds
         How long to capture the ProcMon trace per pass (default 30 seconds).
+        The app has to start within this time.
 
     .PARAMETER TraceLogPath
         Path to an existing TraceFixup .log/.txt to feed into each pass's
@@ -143,7 +196,7 @@ function Invoke-MsixAutoFixLoop {
             -Pfx cert.pfx -PfxPassword $pw
 
     .EXAMPLE
-        # With sandbox trace capture:
+        # On a test PC, also stop when a pass gives no new failures in a trace
         Invoke-MsixAutoFixLoop -PackagePath app.msix `
             -StopOn NoNewFixes,NoRegressions -CaptureTrace `
             -TraceDurationSeconds 30 `
@@ -167,7 +220,7 @@ function Invoke-MsixAutoFixLoop {
         [ValidateRange(0.0, 1.0)]
         [double]$MinConfidence = 0.85,
 
-        # Trace / sandbox options
+        # Trace options
         [switch]$CaptureTrace,
         [int]$TraceDurationSeconds = 30,
         [string]$TraceLogPath,
@@ -193,6 +246,12 @@ function Invoke-MsixAutoFixLoop {
 
     if ($CaptureTrace -and $TraceLogPath) {
         throw '-CaptureTrace and -TraceLogPath are mutually exclusive.'
+    }
+    if ($CaptureTrace -and $SkipSigning) {
+        throw '-CaptureTrace installs the changed package, and Windows installs only a signed one: leave out -SkipSigning.'
+    }
+    if ($CaptureTrace -and 'NoRegressions' -notin $StopOn) {
+        Write-MsixLog -Level Warning -Message '-CaptureTrace does nothing without -StopOn NoRegressions.'
     }
 
     # A preview plans one pass on the package as it is and changes nothing.
@@ -259,8 +318,8 @@ function Invoke-MsixAutoFixLoop {
         # ── 2. Plan ──
         $plan = Invoke-MsixAutoFixFromAnalysis -Report $report @fixArgs -DryRun
 
-        # Only the names and reasons: a stage's Action is a script block, and
-        # turning one into JSON takes gigabytes of memory.
+        # The names and reasons say what the pass does; New-MsixRemediationPlan
+        # makes a file with the commands.
         $stages = @($plan.Plan | Where-Object { $_ } | Select-Object -Property Stage, Reason)
         $planFile = [pscustomobject]@{ PackagePath = $targetPath; Plan = $stages; DryRun = [bool]$preview }
         _MsixWriteUtf8 -Path (Join-Path -Path $passDir -ChildPath 'plan.json') `
@@ -285,7 +344,7 @@ function Invoke-MsixAutoFixLoop {
 
         # ── 3. Stop: NoNewFixes ──
         $newStages = @($stages | Where-Object { $applied.Add("$($_.Stage)|$($_.Reason)") })
-        if ('NoNewFixes' -in $StopOn -and $newStages.Count -eq 0) {
+        if ($newStages.Count -eq 0) {
             Write-MsixLog -Level Info -Message "AutoFixLoop stopping: no new fixes planned (pass $pass)."
             $passSummary.StopReason = 'NoNewFixes'
             $stopReason = 'NoNewFixes'
@@ -305,45 +364,48 @@ function Invoke-MsixAutoFixLoop {
         if ($CaptureTrace -and 'NoRegressions' -in $StopOn) {
             $tracePath = Join-Path -Path $passDir -ChildPath 'trace.pml'
             Write-MsixLog -Level Info -Message "AutoFixLoop: capturing trace ($TraceDurationSeconds s)..."
+            $traced = $false
             try {
-                # Invoke-MsixProcMonCapture takes -PackageFamilyName and -AppId,
-                # NOT -PackagePath (issue #153). The old call could never bind, so
-                # it threw ParameterBindingException into the catch below on every
-                # pass: no .pml was ever produced, and the NoRegressions stop
-                # condition never received delta data. The documented -CaptureTrace
-                # feature had therefore never worked. Derive the identity the
-                # cmdlet actually needs from the package under test.
-                [xml]$traceManifest = Get-MsixManifest -Path $targetPath
-                $identity = $traceManifest.Package.Identity
-                if (-not $identity) { throw "Cannot resolve package identity from '$targetPath'." }
-                $familyName = '{0}_{1}' -f $identity.Name, (Get-MsixPublisherId -Publisher $identity.Publisher)
-                $firstApp = @($traceManifest.Package.Applications.Application | Where-Object { $null -ne $_ }) |
-                            Select-Object -First 1
-                if (-not $firstApp) { throw "Cannot resolve an Application Id from '$targetPath'." }
-
-                Invoke-MsixProcMonCapture -PackageFamilyName $familyName `
-                    -AppId $firstApp.GetAttribute('Id') `
-                    -OutputPml $tracePath -DurationSeconds $TraceDurationSeconds
+                if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Install the package of pass $pass, trace the app and remove it again")) {
+                    _MsixTraceChangedPackage -PackagePath $targetPath -OutputPml $tracePath -DurationSeconds $TraceDurationSeconds `
+                        -Pfx $Pfx -PfxPassword $PfxPassword
+                    $traced = $true
+                }
             } catch {
                 Write-MsixLog -Level Warning -Message "AutoFixLoop: trace capture failed on pass $pass - $_"
             }
 
-            if ($prevTracePath -and (Test-Path -LiteralPath $tracePath)) {
-                $delta = Compare-MsixTrace -Baseline $prevTracePath -Candidate $tracePath
+            if ($prevTracePath -and $traced) {
+                # Process Monitor records the whole PC: other programs fail differently every time.
+                $programs = @(_MsixGetPackagePayloadPath -PackagePath $targetPath | Where-Object { $_ -like '*.exe' } |
+                    ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
+                $delta = Compare-MsixTrace -Baseline $prevTracePath -Candidate $tracePath -ProcessName $programs
                 _MsixWriteUtf8 -Path (Join-Path -Path $passDir -ChildPath 'trace-delta.json') `
                                -Text ($delta | ConvertTo-Json -Depth 10 -Compress)
-                $passSummary.TraceDelta = $delta.Summary
 
-                if ('NoRegressions' -in $StopOn -and $delta.Summary.IntroducedCount -eq 0) {
-                    Write-MsixLog -Level Info -Message "AutoFixLoop stopping: no regressions introduced (pass $pass)."
-                    $passSummary.StopReason = 'NoRegressions'
-                    $stopReason = 'NoRegressions'
-                    $passSummaries.Add($passSummary)
-                    $prevTracePath = $tracePath
-                    break
+                # A program that runs always has some failures, such as a DLL that it looks for in
+                # its own folder first. Without any the app did not run, and that says nothing
+                # about the package.
+                $empty = @(
+                    if ($delta.Summary.BaselineRowCount -eq 0)  { $prevTracePath }
+                    if ($delta.Summary.CandidateRowCount -eq 0) { $tracePath }
+                )
+                if ($empty) {
+                    Write-MsixLog -Level Warning -Message ("AutoFixLoop: no comparison in pass $pass, because the app did not run during $($empty -join ' and '). " +
+                        'See whether it starts, or give it more time with -TraceDurationSeconds.')
+                    $traced = $tracePath -notin $empty      # the next pass needs a trace in which the app ran
+                } else {
+                    $passSummary.TraceDelta = $delta.Summary
+                    if ('NoRegressions' -in $StopOn -and $delta.Summary.IntroducedCount -eq 0) {
+                        Write-MsixLog -Level Info -Message "AutoFixLoop stopping: no regressions introduced (pass $pass)."
+                        $passSummary.StopReason = 'NoRegressions'
+                        $stopReason = 'NoRegressions'
+                        $passSummaries.Add($passSummary)
+                        break
+                    }
                 }
             }
-            $prevTracePath = $tracePath
+            if ($traced) { $prevTracePath = $tracePath }
         }
 
         $passSummaries.Add($passSummary)

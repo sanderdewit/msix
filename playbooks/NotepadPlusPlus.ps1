@@ -9,10 +9,10 @@
     Name        = 'Notepad++'
     Description = 'Merge NppShell sparse package, declare modern context menu, let Notepad++ write in its own folder (plugins, themes, userDefineLangs), strip uninstaller artefacts.'
 
+    # The program alone: whoever repackages the app chooses the identity name,
+    # and the publisher is that of their own certificate.
     Match = @{
-        IdentityName     = '^Notepad(\+\+)?$'
-        ExecutableLeaf   = '^notepad\+\+\.exe$'
-        PublisherSubject = 'Notepad\+\+ Team'
+        ExecutableLeaf = '^notepad\+\+\.exe$'
     }
 
     Steps = @(

@@ -220,9 +220,11 @@ function Resolve-MsixProcMonPath {
     <#
     .SYNOPSIS
         Finds procmon.exe (Sysinternals Process Monitor). Order:
-        $env:MSIX_PROCMON_PATH > PATH > C:\PSF\ProcessMonitor > Sysinternals install dirs.
+        $env:MSIX_PROCMON_PATH > PATH > the module's tools folder, where
+        Install-MsixProcMon puts it > C:\PSF\ProcessMonitor > Sysinternals
+        install dirs. Returns nothing when there is none.
         .EXAMPLE
-        # Where is procmon.exe (downloads if missing)?
+        # Where is procmon.exe?
         Resolve-MsixProcMonPath
 
     #>
@@ -236,9 +238,13 @@ function Resolve-MsixProcMonPath {
     # not exist by default - so any standard user could create it, own the
     # contents, and have their binary run as SYSTEM. The same applies to the
     # MSIX_PROCMON_PATH override, which is a plain user-settable variable.
+    $toolsRoot = $null
+    try { $toolsRoot = Get-MsixToolsRoot } catch { Write-MsixLog -Level Debug -Message "No tools folder to look for Process Monitor in: $($_.Exception.Message)" }
     foreach ($p in @(
         $(if ($env:MSIX_PROCMON_PATH -and (Test-Path -LiteralPath $env:MSIX_PROCMON_PATH)) { (Resolve-Path -LiteralPath $env:MSIX_PROCMON_PATH).Path }),
         $((Get-Command -Name procmon.exe, procmon64.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source),
+        $(if ($toolsRoot) { Join-Path -Path $toolsRoot -ChildPath 'procmon\Procmon.exe' }),
+        $(if ($toolsRoot) { Join-Path -Path $toolsRoot -ChildPath 'procmon\Procmon64.exe' }),
         'C:\PSF\ProcessMonitor\Procmon.exe',
         'C:\PSF\ProcessMonitor\Procmon64.exe',
         "${env:ProgramFiles}\SysInternals\Procmon.exe",
@@ -274,7 +280,7 @@ function Invoke-MsixProcMonCapture {
         Optional process name to filter for (improves signal-to-noise).
 
     .NOTES
-        Requires Sysinternals Process Monitor on PATH or at C:\PSF\ProcessMonitor.
+        Requires Sysinternals Process Monitor: Install-MsixProcMon downloads it.
         See https://learn.microsoft.com/sysinternals/downloads/procmon
         .EXAMPLE
         # Start the installed app and record its failures for a minute
@@ -295,7 +301,7 @@ function Invoke-MsixProcMonCapture {
     )
     $procmon = Resolve-MsixProcMonPath
     if (-not $procmon) {
-        throw 'Process Monitor (procmon.exe) not found. Set $env:MSIX_PROCMON_PATH or place it on PATH.'
+        throw 'Process Monitor (procmon.exe) not found. Run Install-MsixProcMon, set $env:MSIX_PROCMON_PATH or place it on PATH.'
     }
 
     Write-MsixLog -Level Info -Message "Starting Process Monitor capture: $OutputPml"
@@ -353,7 +359,7 @@ function Get-MsixProcMonFailure {
         Path to the .pml file produced by Invoke-MsixProcMonCapture.
 
     .PARAMETER ProcessName
-        Optional filter on Process Name column.
+        Only the rows of these processes. A part of the name is enough.
         .EXAMPLE
         # Pull the failure rows out of a ProcMon capture
         Get-MsixProcMonFailure -PmlPath .\trace.pml -ProcessName app
@@ -363,7 +369,7 @@ function Get-MsixProcMonFailure {
     param(
         [Parameter(Mandatory)]
         [string]$PmlPath,
-        [string]$ProcessName
+        [string[]]$ProcessName
     )
 
     if (-not (Test-Path -LiteralPath $PmlPath)) { throw "PML not found: $PmlPath" }
@@ -383,7 +389,15 @@ function Get-MsixProcMonFailure {
 
     $rows = Import-Csv -Path $csv
     if ($ProcessName) {
-        $rows = $rows | Where-Object { $_.'Process Name' -like "*$ProcessName*" }
+        # A capture has many rows of few processes: decide once per process.
+        $keep = @{}
+        $rows = foreach ($row in $rows) {
+            $process = [string]$row.'Process Name'
+            if (-not $keep.ContainsKey($process)) {
+                $keep[$process] = @($ProcessName | Where-Object { $process -like "*$_*" }).Count -gt 0
+            }
+            if ($keep[$process]) { $row }
+        }
     }
 
     return $rows | Where-Object { $_.Result -and $_.Result -ne 'SUCCESS' }
@@ -647,7 +661,8 @@ function Get-MsixCompatibilityReport {
         finding with a manifest setting instead).
         .EXAMPLE
         # Full compatibility report for a package
-        Get-MsixCompatibilityReport -PackagePath app.msix | ConvertTo-MsixReportHtml -OutputPath report.html
+        $report = Get-MsixCompatibilityReport -PackagePath app.msix
+        ConvertTo-MsixReportHtml -Report $report -PackagePath app.msix | Set-Content report.html
 
     #>
     [CmdletBinding()]

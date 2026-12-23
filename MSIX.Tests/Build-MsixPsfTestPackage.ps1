@@ -71,7 +71,7 @@ function New-TestPackage {
 }
 
 function Read-TestPackage {
-    # Files: the package's paths. Exe: Application Id -> Executable. Text: path -> content of the .json files.
+    # Files: the package's paths. Exe: Application Id -> Executable. Text: path -> content of the .json and .ps1 files.
     param([string]$Path)
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
@@ -81,7 +81,7 @@ function Read-TestPackage {
             $name = [Uri]::UnescapeDataString($entry.FullName).Replace('/', '\')
             if ($name -match '^(?:\[Content_Types\]\.xml|AppxBlockMap\.xml|AppxMetadata\\)') { continue }
             $result.Files += $name
-            if ($name -notmatch '(?:\.json|^AppxManifest\.xml)$') { continue }
+            if ($name -notmatch '(?:\.json|\.ps1|^AppxManifest\.xml)$') { continue }
             $reader = New-Object -TypeName IO.StreamReader -ArgumentList $entry.Open()
             try { $result.Text[$name] = $reader.ReadToEnd() } finally { $reader.Dispose() }
         }

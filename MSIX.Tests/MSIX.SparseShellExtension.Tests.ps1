@@ -96,15 +96,18 @@ Describe 'Import-MsixSparseShellExtension missing nested package (real package)'
         }
     }
 
-    It 'does not throw when the named nested package is absent (warns and returns)' {
-        $pkg = Join-Path -Path $script:WorkDir -ChildPath 'base.msix'
-        $out = Join-Path -Path $script:WorkDir -ChildPath 'merged.msix'
+    It 'does not throw, and gives a copy of the package at -OutputPath, when <Case>' -ForEach @(
+        @{ Case = 'the named nested package is absent'; Name = 'named'; With = @{ NestedPackagePath = 'NppShell.msix' }; Message = 'not present inside the package' }
+        @{ Case = 'the package holds no nested package'; Name = 'none'; With = @{}; Message = 'No nested package found' }
+    ) {
+        $pkg = Join-Path -Path $script:WorkDir -ChildPath "$Name.msix"
+        $out = Join-Path -Path $script:WorkDir -ChildPath "$Name-merged.msix"
         $fx  = New-MsixTestFixture -OutputPath $pkg
 
-        $info = Import-MsixSparseShellExtension -PackagePath $fx.PackagePath `
-                    -NestedPackagePath 'NppShell.msix' -OutputPath $out -SkipSigning 6>&1 | Out-String
+        $info = Import-MsixSparseShellExtension -PackagePath $fx.PackagePath @With -OutputPath $out -SkipSigning 6>&1 | Out-String
         # No throw is the contract; assert the graceful-skip message surfaced.
-        $info | Should -Match 'not present inside the package'
+        $info | Should -Match $Message
+        (Get-FileHash -LiteralPath $out).Hash | Should -Be (Get-FileHash -LiteralPath $pkg).Hash
 
         if (Test-Path -LiteralPath $fx.StagingFolder) { Remove-Item -LiteralPath $fx.StagingFolder -Recurse -Force }
     }

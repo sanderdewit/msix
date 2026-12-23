@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.9'
+    ModuleVersion     = '0.75.10'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,40 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.10 (start scripts that can stop an app, and other smaller fixes)
+
+FIXED: Package Support Framework.
+- -StopOnScriptError did nothing. When a start script fails now, the app does not
+  start and the user gets a message.
+- New: -ExecutionPolicy for start and end scripts. Windows clients allow no
+  scripts by default, and the app then starts without its script.
+- A fixup can be for one program ('process'). Those of an accelerator went to
+  every application.
+- With PSF for both, a 64-bit program could not start a 32-bit program of the same
+  package, or the other way round.
+- Add-MsixPsfV2 warns when the package lacks the VC++ runtime that PSF needs, and
+  AutoFix bundles it with -VcRuntimeSourceFolder.
+- Add-MsixSplashScreen is obsolete: PSF has no splash screen.
+
+FIXED: AutoFix.
+- Invoke-MsixAutoFixLoop -CaptureTrace traced the installed version, not the
+  package it had just changed. It compares only the programs in the package.
+- New-MsixRemediationPlan takes the plan of AutoFix, for a file to review first.
+- The Notepad++ playbook matches a repackaged Notepad++, and
+  Invoke-MsixBulkAnalysis -Resume analyses failed packages again.
+
+FIXED: Add-MsixCapability for webcam and other device capabilities, 32-bit COM
+classes that were not found, no file at -OutputPath when nothing had to change,
+registry DWORDs of 0x80000000 and higher, and examples with parameters that do
+not exist.
+
+FIXED: signing tries again when the timestamp server misses a request, and says
+what signtool's error code means.
+
+CHANGED: New-MsixSelfSignedCertificate does not leave the private key in your
+certificate store, unless you add -KeepInStore. A copy of the certificate without
+it stays in Cert:\CurrentUser\CA, where Windows puts one.
+
 ## v0.75.9 (writes to fixed folders, and three settings that did nothing)
 
 FIXED: a write to C:\Program Files\<app> or C:\ProgramData\<app> that fails gave
@@ -348,68 +382,25 @@ plan with step arguments again if an older version made it.
 
 ## v0.75.6 (VC++ runtime bundling: the whole redistributable, helper programs, the runtime's own imports)
 
-FIXED: redistributable DLLs that packages import were not on the known list, so
-they were never reported or bundled: msvcp140_atomic_wait.dll (TortoiseGit),
-vcomp140.dll (a Paint.NET plugin), msvcp140_codecvt_ids.dll,
-vcruntime140_threads.dll, vccorlib140.dll, mfcm140.dll, mfcm140u.dll and
-vcamp140.dll. Their debug names are reported, never bundled. The source folder
-must hold every DLL a package imports (#153): point -SourceFolder at the Redist
-<version>\<arch> folder, which has the MFC, OpenMP and CXXAMP folders next to
-the CRT. VC++ 2010-2013 programs also need msvcr100/110/120 and msvcp100/110/120
-in it, from Microsoft's VC++ 2010, 2012 or 2013 redistributable.
-
-FIXED: helper programs in other folders got no runtime. Windows looks for a
-program's DLLs next to the program, but only the first executable's folder got
-them (Erlang/OTP's lib\os_mon\priv\bin\*.exe, Install.exe, erl_call.exe). Every
-other folder with a program that misses its runtime now gets the DLLs its own
-files import, under the same conflict rules. Get-MsixVcRuntimeReference counts a
-copy for a program only in its own folder or the VFS system folder of its
-architecture (VFS\SystemX64, VFS\SystemX86), so such a program is reported even
-when the first executable's folder has the DLL, and a copy in another folder
-(Tableau's bundled Java runtime) no longer counts for it.
-
-FIXED: the runtime's own imports were not bundled. x64 msvcp140.dll imports
-vcruntime140_1.dll and mfcm140u.dll imports mfc140u.dll, so a program that
-imports only the first still failed without the redistributable.
-Add-MsixVcRuntimeBundle reads the import tables of the source DLLs and copies
-what they need into the same folder.
+FIXED: Get-MsixVcRuntimeReference and Add-MsixVcRuntimeBundle.
+- They know all DLLs of the redistributable now, also vcomp140.dll, mfcm140u.dll and
+  msvcp140_atomic_wait.dll. -SourceFolder must hold every DLL that the package
+  imports (#153): use the Redist <version>\<arch> folder. Programs made with VC++
+  2010-2013 also need msvcr100/110/120 and msvcp100/110/120 in it.
+- Helper programs in other folders get the runtime too, next to the program.
+- The DLLs that the runtime itself imports are bundled with it.
 
 ## v0.75.5 (VC++ runtime bundling: real import tables, debug CRT, per-program architecture)
 
-FIXED: imports past the first 8 MB of a file were never seen.
-Get-MsixVcRuntimeReference string-scanned only the first 8 MB of each .exe/.dll.
-Plex's 37 MB PlexMediaServer.dll names CONCRT140.dll at 33.3 MB, so concrt140.dll
-was not bundled and Plex stopped at "CONCRT140.dll was not found".
-- The scan now reads the PE import table and delay-import table: the headers and
-  the DLL names only, so a large file costs a few small reads.
-- A file without a readable import table is scanned whole, in blocks.
-- Names that are only text in a file no longer count. In the packages checked,
-  every bundle abort on ucrtbase.dll was such text (System.Private.CoreLib.dll,
-  Electrum, TortoiseGit, FileSeek).
+FIXED: the same two commands.
+- They read the import table of every program and DLL. Before, they did not see an
+  import after the first 8 MB of a file, and took text for one.
+- The debug runtime (vcruntime140d.dll) may not be bundled. It gives a warning now,
+  and the other DLLs are bundled; before, the whole bundle failed.
+- Every program gets DLLs of its own architecture, not that of the package.
 
-FIXED: a debug CRT reference aborted the whole bundle. Erlang/OTP's
-beam.debug.smp.dll imports ucrtbased.dll, vcruntime140d.dll, msvcp140d.dll and
-vcruntime140_1d.dll, which no redist folder holds. Add-MsixVcRuntimeBundle threw
-"Only 3 of 7 ...", and erl.exe shipped without vcruntime140.dll. The debug CRT is
-not redistributable, so it is never bundled now. A warning names those DLLs and
-the files that import them, and the release DLLs are bundled as usual. A release
-DLL that -SourceFolder lacks still fails the call (#153).
-
-FIXED: DLLs were picked by the package architecture, not the importing
-program's. An x86 package with x64 programs looked for an x86 vcruntime140_1.dll,
-which does not exist, and threw. Each program now gets DLLs of its own
-architecture:
-- the package architecture next to the first executable, as before;
-- another architecture next to its own programs.
-A folder never gets a DLL that a program of another architecture needs or holds
-there; only the main program's folder is filled anyway. Existing files are never
-overwritten, and arm64 importers are reported. Each such gap is a warning.
-
-NEW: Get-MsixVcRuntimeReference returns Imports (each DLL with its importing file
-and that file's architecture), MissingImports and MissingDebug, and fills
-PackagePath (it was empty). Missing counts a bundled DLL only for programs of its
-architecture. Add-MsixVcRuntimeBundle returns Copied and Warnings, and scans its
-own unpacked workspace instead of unpacking the package a second time.
+NEW: Get-MsixVcRuntimeReference returns Imports, MissingImports and MissingDebug, and
+Add-MsixVcRuntimeBundle returns Copied and Warnings.
 
 Full history: CHANGELOG.md.
 '@

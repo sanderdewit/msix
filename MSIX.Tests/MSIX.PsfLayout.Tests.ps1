@@ -75,7 +75,7 @@ Describe 'Add-MsixPsfV2 bitness' -Tag 'Integration' {
         $r = Read-TestPackage -Path $p
         $folder = $Exe -replace '[^\\]*$', ''
         $r.Exe['A'] | Should -Be "${folder}PsfLauncher$Bits.exe"
-        foreach ($file in "PsfRuntime$Bits.dll", "PsfRunDll$Bits.exe", "FileRedirectionFixup$Bits.dll") { $r.Files | Should -Contain "$folder$file" }
+        foreach ($file in "$($folder)PsfRuntime$Bits.dll", "PsfRunDll$Bits.exe", "$($folder)FileRedirectionFixup$Bits.dll") { $r.Files | Should -Contain $file }
         @($r.Files | Where-Object { $_ -match 'Psf|Fixup' }).Count | Should -Be 4
     }
 
@@ -103,6 +103,50 @@ Describe 'Add-MsixPsfV2 bitness' -Tag 'Integration' {
         $r = Read-TestPackage -Path $p
         @($r.Exe.Values) | Should -Be 'App\PsfLauncher64.exe', 'App\PsfLauncher32.exe'
         foreach ($bits in 32, 64) { foreach ($file in "PsfRuntime$bits.dll", "FileRedirectionFixup$bits.dll") { $r.Files | Should -Contain "App\$file" } }
+    }
+
+    It 'puts PsfRunDll in the package root, where a program finds it that starts one of the other architecture' {
+        # PSF looks in the root. A copy in another folder it starts by its name
+        # alone, so the other program did not start: error 2, file not found.
+        $p = New-TestPackage -Name 'bits-start' -App @{ Id = 'A'; Exe = 'App\a.exe' }, @{ Id = 'B'; Exe = 'App\b.exe'; Bytes = (New-TestExe -Machine 'x86') } -File @(
+            @{ Path = 'App\PsfRunDll64.exe'; Content = 'from an older module version' })
+        Add-TestPsf -Path $p -Fixups (& $script:Redirect)
+        @((Read-TestPackage -Path $p).Files | Where-Object { $_ -match 'RunDll' } | Sort-Object) | Should -Be 'PsfRunDll32.exe', 'PsfRunDll64.exe'
+    }
+}
+
+Describe 'Add-MsixPsfV2 with a fixup for another program of the app' -Tag 'Integration' {
+    BeforeEach { if (-not $script:HaveMakeAppx) { Set-ItResult -Skipped -Because 'MakeAppx is not available' } }
+
+    It 'adds the PSF files that a 32-bit helper of a 64-bit app needs' {
+        $p = New-TestPackage -Name 'helper' -App @{ Id = 'A'; Exe = 'App\a.exe' } -File @{ Path = 'Tools\helper.exe'; Bytes = (New-TestExe -Machine x86) }
+        $redirect = & $script:Redirect
+        $redirect['process'] = 'helper'
+        Add-TestPsf -Path $p -Fixups $redirect
+        $r = Read-TestPackage -Path $p
+        $r.Files | Should -Contain 'App\FileRedirectionFixup32.dll'
+        $r.Files | Should -Contain 'App\PsfRuntime32.dll'
+        $r.Files | Should -Contain 'PsfRunDll32.exe'
+        $r.Config.processes.executable        | Should -Be 'a', 'helper'
+        @($r.Config.processes[0].fixups).Count | Should -Be 0
+        $r.Config.processes[1].fixups.dll      | Should -Be 'FileRedirectionFixup.dll'
+    }
+
+    It 'lets a rule for C:\Program Files work in such a helper' {
+        # The app is 64-bit, but the rule is for a program that is not.
+        $p = New-TestPackage -Name 'helperfolder' -App @{ Id = 'A'; Exe = 'App\a.exe' } -File @{ Path = 'Tools\helper.exe'; Bytes = (New-TestExe -Machine x86) }
+        $redirect = & $script:Redirect 'VFS/ProgramFilesX64/App/' '.*\.log'
+        $redirect['process'] = 'helper'
+        Add-TestPsf -Path $p -Fixups $redirect
+        (Read-TestPackage -Path $p).Config.processes[1].fixups[0].config.redirectedPaths.packageRelative.base |
+            Should -Be 'VFS/ProgramFilesX64/App/', 'VFS/AppVPackageDrive/Program Files/App/'
+    }
+
+    It 'says so when no program in the package has that name' {
+        $p = New-TestPackage -Name 'nohelper' -App @{ Id = 'A'; Exe = 'App\a.exe' }
+        $redirect = & $script:Redirect
+        $redirect['process'] = 'helper'
+        Add-TestPsf -Path $p -Fixups $redirect 6>&1 | Out-String -Width 4096 | Should -Match "\[Warning\] No program in the package has a name that matches 'helper'"
     }
 }
 

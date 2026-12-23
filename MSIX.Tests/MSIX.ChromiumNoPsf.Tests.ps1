@@ -237,16 +237,18 @@ Describe 'Auto-fix stages leave PSF out for a Chromium-based target' -Tag 'AutoF
         Should -Invoke -ModuleName MSIX Add-MsixRuntimeDependency -Times 1 -Exactly -ParameterFilter { $Runtime -eq 'None' }
     }
 
-    It 'Invoke-MsixAutoFix skips its InjectPsf and splash stages for Chrome, not for a plain app' {
-        $splash = Join-Path $TestDrive 'splash.png'
-        [IO.File]::WriteAllBytes($splash, [byte[]](0x89, 0x50))
+    It 'Invoke-MsixAutoFix skips its InjectPsf stage for Chrome, not for a plain app' {
         $fixups = @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' )
-        $chrome = Invoke-MsixAutoFix -PackagePath $script:ChromeZip -PsfFixups $fixups -SplashImagePath $splash -SplashAppId 'GOOGLE.CHROME' -DryRun 6>$null
+        $chrome = Invoke-MsixAutoFix -PackagePath $script:ChromeZip -PsfFixups $fixups -DryRun 6>$null
         @($chrome.Stages) | Should -Not -Contain 'Recommended:InjectPsf'
-        @($chrome.Stages) | Should -Not -Contain 'Optional:AddSplashImage'
-        $plain = Invoke-MsixAutoFix -PackagePath $script:PlainZip -PsfFixups $fixups -SplashImagePath $splash -SplashAppId 'App' -DryRun 6>$null
+        $plain = Invoke-MsixAutoFix -PackagePath $script:PlainZip -PsfFixups $fixups -DryRun 6>$null
         @($plain.Stages) | Should -Contain 'Recommended:InjectPsf'
-        @($plain.Stages) | Should -Contain 'Optional:AddSplashImage'
+    }
+
+    It 'Invoke-MsixAutoFix ignores the splash screen parameters, with a warning' {
+        $log = Invoke-MsixAutoFix -PackagePath $script:PlainZip -RemoveUpdaters -SplashImagePath 'C:\nope.png' -SplashAppId 'App' -DryRun 6>&1
+        $log | Out-String -Width 4096 | Should -Match '\[Warning\].*has no splash screen'
+        @(@($log | Where-Object { $_.PSObject.Properties['Stages'] }).Stages) | Should -Be 'PrePsf:RemoveUpdaters'
     }
 }
 

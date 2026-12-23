@@ -352,7 +352,7 @@ function Start-MsixDebugSession {
         # Start-MsixSandbox -AutoSign chains everything below for you.
         $cert  = New-MsixSelfSignedCertificate -PackagePath C:\Drop\broken.msix
         $wsb   = New-MsixSandboxConfig -DropFolder C:\Drop -PackageName broken.msix `
-                                       -CertPath $cert.CerPath
+                                       -CertPath $cert.CertPath
         Start-Process -FilePath $wsb
         # Inside the sandbox the bootstrap auto-calls:
         #   Start-MsixDebugSession -PackagePath C:\msix-drop\broken.msix `

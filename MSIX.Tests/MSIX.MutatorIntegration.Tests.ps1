@@ -45,7 +45,7 @@ Describe 'Manifest changes on <What>' -Tag 'Integration' -ForEach @(
     # MakeAppx checks the manifest against the schema, so a wrong place for an
     # element fails the repack.
     It '<Command> gives a package MakeAppx accepts' -ForEach @(
-        @{ Command = 'Add-MsixCapability'; With = @{ Names = 'allowElevation', 'internetClient', 'documentsLibrary' }; Expected = 'allowElevation', 'internetClient', 'documentsLibrary' }
+        @{ Command = 'Add-MsixCapability'; With = @{ Names = 'allowElevation', 'webcam', 'internetClient', 'documentsLibrary' }; Expected = 'allowElevation', 'internetClient', 'documentsLibrary', 'webcam' }
         @{ Command = 'Add-MsixAppIsolation'; With = @{ Capabilities = 'privateNetworkClientServer', 'webcam' }; Expected = 'privateNetworkClientServer', 'webcam' }
         @{ Command = 'Set-MsixFileSystemWriteVirtualization'; With = @{}; Expected = 'unvirtualizedResources' }
         @{ Command = 'Add-MsixAlias'; With = @{}; Expected = @() }
@@ -56,6 +56,8 @@ Describe 'Manifest changes on <What>' -Tag 'Integration' -ForEach @(
         $names = @($m.SelectNodes("/*/*[local-name()='Capabilities']/*") | ForEach-Object { $_.GetAttribute('Name') })
         foreach ($name in $Expected) { $names | Should -Contain $name }
         if ($What -match 'device') { $names | Should -Contain 'microphone' }
+        # Windows asks the user for the camera only when it is a DeviceCapability.
+        if ($Expected -contains 'webcam') { $m.SelectSingleNode("//*[@Name='webcam']").LocalName | Should -Be 'DeviceCapability' }
         # Every prefix a command added is one an older Windows may ignore.
         $m.Package.GetAttribute('IgnorableNamespaces') -split ' ' | Where-Object { $_ } | ForEach-Object { $m.Package.GetNamespaceOfPrefix($_) | Should -Not -BeNullOrEmpty }
     }
@@ -128,10 +130,13 @@ Describe 'Add-MsixCapability end-to-end (real package)' -Tag 'Integration' {
         $out = Join-Path -Path $script:CapDir -ChildPath 'with-std-cap.msix'
         Test-Path -LiteralPath $out | Should -BeTrue -Because 'earlier test must have produced the base package'
 
-        # internetClient is already in with-std-cap.msix; _MsixMutatePackage skips
-        # the repack entirely (correct no-op behaviour) — no output file is written.
+        # internetClient is already in with-std-cap.msix, so there is nothing to
+        # repack. With -OutputPath the next step expects a package there: a copy.
         { Add-MsixCapability -PackagePath $out -Names 'internetClient' -SkipSigning } |
             Should -Not -Throw -Because 're-adding a present capability must not throw'
+        $copy = Join-Path -Path $script:CapDir -ChildPath 'with-std-cap-copy.msix'
+        Add-MsixCapability -PackagePath $out -Names 'internetClient' -OutputPath $copy -SkipSigning
+        (Get-FileHash -LiteralPath $copy).Hash | Should -Be (Get-FileHash -LiteralPath $out).Hash
 
         # Count in the unchanged source file must still be exactly 1.
         [xml]$m        = Get-MsixManifest -Path $out

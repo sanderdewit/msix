@@ -27,8 +27,6 @@ function Invoke-MsixAutoFix {
             - AddAliases              register AppExecutionAlias for top-level exes
             - InjectPsf               run Add-MsixPsfV2 with the fixups you supply
             - BundleVcRuntimes        copy missing VC runtime DLLs in
-          Optional
-            - AddSplashImage          show a splash while a startScript runs
 
         Every stage writes back into the SAME file (or -OutputPath if set) and
         passes -SkipSigning so we sign once at the end. Use -DryRun to see
@@ -66,10 +64,11 @@ function Invoke-MsixAutoFix {
         If set, runs Add-MsixVcRuntimeBundle with this source folder.
 
     .PARAMETER SplashImagePath
-        If set, runs Add-MsixSplashScreen after PSF.
+        Obsolete, and ignored with a warning: PSF has no splash screen.
 
     .PARAMETER SplashAppId
-        If set, runs Add-MsixSplashScreen after PSF.
+        Obsolete, and ignored.
+
     .PARAMETER VersionBumpComponent
         If set, runs Update-MsixPackageVersion before any other stage.
 
@@ -123,7 +122,7 @@ function Invoke-MsixAutoFix {
         [string[]]$PsfAdditionalFiles,
         [string]$VcRuntimeSourceFolder,
 
-        # Optional stage
+        # Obsolete: PSF has no splash screen
         [string]$SplashImagePath,
         [ValidatePattern(
             '^[A-Za-z_][A-Za-z0-9_.-]*$'
@@ -208,7 +207,7 @@ function Invoke-MsixAutoFix {
     # sandboxed child processes refuse the injected runtime. A package that
     # already carries PSF is not affected (see _MsixGetChromiumPsfTarget).
     $chromiumPsfTarget = $null
-    if ($PsfFixups -or $PsfAppOptions -or ($SplashImagePath -and $SplashAppId)) {
+    if ($PsfFixups -or $PsfAppOptions) {
         $chromiumPsfTarget = _MsixGetChromiumPsfTarget -PackagePath $PackagePath
     }
     if (($PsfFixups -or $PsfAppOptions) -and $chromiumPsfTarget) {
@@ -232,15 +231,8 @@ function Invoke-MsixAutoFix {
             Add-MsixVcRuntimeBundle -PackagePath $current -SourceFolder $VcRuntimeSourceFolder -SkipSigning
         }
     }
-    if ($SplashImagePath -and $SplashAppId -and $chromiumPsfTarget) {
-        # The splash screen is a PSF startScript setting: without PSF there is
-        # no config.json to put it in.
-        Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'Optional:AddSplashImage' -Target $chromiumPsfTarget)
-    }
-    elseif ($SplashImagePath -and $SplashAppId) {
-        _Stage 'Optional:AddSplashImage' {
-            Add-MsixSplashScreen -PackagePath $current -ImagePath $SplashImagePath -AppId $SplashAppId -SkipSigning
-        }
+    if ($SplashImagePath -or $SplashAppId) {
+        Write-MsixLog -Level Warning -Message '-SplashImagePath and -SplashAppId are ignored: the Package Support Framework has no splash screen.'
     }
 
     if ($DryRun) {
@@ -255,7 +247,7 @@ function Invoke-MsixAutoFix {
     if ($PSCmdlet.ShouldProcess($current, "Apply $($stages.Count) auto-fix stages")) {
         foreach ($s in $stages) {
             Write-MsixLog -Level Info -Message "==> $($s.Name)"
-            & $s.Action
+            $null = & $s.Action
         }
     }
 
@@ -274,6 +266,80 @@ function Invoke-MsixAutoFix {
     }
 }
 
+
+function _MsixGetStagePayload {
+    # The files that a stage of Invoke-MsixAutoFixFromAnalysis finds in the
+    # package, without -Except. $null when the package can't be read, as in a
+    # preview of a report without its package: every file then counts as there.
+    param(
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [AllowNull()] [string[]]$Except
+    )
+    $files = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    try {
+        foreach ($file in @(_MsixGetPackagePayloadPath -PackagePath $PackagePath)) { [void]$files.Add($file) }
+    } catch {
+        Write-MsixLog -Level Debug -Message "Cannot list the files in '$PackagePath': $($_.Exception.Message)"
+        return $null
+    }
+    foreach ($path in $Except) {
+        $key = _MsixNormalizePackagePath -Path $path
+        if ($key) { [void]$files.Remove($key) }
+    }
+    return , $files
+}
+
+function _MsixTestStageFile {
+    [OutputType([bool])]
+    param(
+        [AllowNull()] $Payload,
+        [AllowNull()] [AllowEmptyString()] [string]$Path
+    )
+    $key = _MsixNormalizePackagePath -Path $Path
+    return $key -and ($null -eq $Payload -or $Payload.Contains($key))
+}
+
+function _MsixRemoveBundledRuntime {
+    # Removes the folders of a bundled runtime. A step of AutoFix's
+    # DeduplicateBundledRuntime stage only: without the framework package that
+    # the next step connects, the app has no runtime left.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'RuntimeRoot',
+        Justification = 'Read by the -Mutator scriptblock, which runs in a child scope (issue #37).')]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)] [string]$PackagePath,
+        [Parameter(Mandatory)] [string[]]$RuntimeRoot,
+        [switch]$SkipSigning
+    )
+    $null = _MsixMutatePackage -PackagePath $PackagePath -Operation 'strip-runtime' `
+        -SkipSigning:$SkipSigning -NoChangeMessage 'No bundled runtime folders found to strip.' `
+        -Mutator {
+            param($workspace)
+            $removed = 0
+            foreach ($root in $RuntimeRoot) {
+                $full = Join-Path -Path $workspace -ChildPath $root
+                if (-not (Test-Path -LiteralPath $full)) { continue }
+                # Through the shared removal helper, so a manifest declaration
+                # that named a file in the runtime (an Extension, a COM server,
+                # a LoaderSearchPathEntry on one of its folders) goes with it,
+                # and an Application's own Executable stays.
+                $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.FullName.Substring($workspace.Length + 1) })
+                $strip = _MsixRemoveWorkspaceFile -Workspace $workspace -RelativePath $files
+                if ((Test-Path -LiteralPath $full) -and
+                    -not @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue).Count) {
+                    [IO.Directory]::Delete($full, $true)   # only empty folders were left
+                }
+                if ($strip.Removed.Count -eq 0) { continue }
+                $removed++
+                $keptNote = ''
+                if ($strip.Kept.Count) { $keptNote = " ($($strip.Kept.Count) file(s) kept: the manifest needs them)" }
+                Write-MsixLog -Level Info -Message "Stripped bundled runtime: $root$keptNote"
+            }
+            if ($removed -eq 0) { return $null }
+            @{ RuntimesStripped = $removed }
+        }
+}
 
 function Invoke-MsixAutoFixFromAnalysis {
     <#
@@ -412,7 +478,9 @@ function Invoke-MsixAutoFixFromAnalysis {
         to allow the lossy COM/context-menu removal required by isolation.
 
     .PARAMETER DryRun
-        Print the plan and return without mutating.
+        Print the plan and return without mutating. The returned Plan has a
+        Stage, a Reason and the Steps of each stage. New-MsixRemediationPlan
+        takes it as -AppliedFixes, for a file to review and apply later.
 
     .PARAMETER OutputPath
         Forwarded to the underlying fixers. Signing only happens once at the end.
@@ -513,7 +581,10 @@ function Invoke-MsixAutoFixFromAnalysis {
         ([double]$_.Confidence -ge $MinConfidence)
     })
 
-    # Categorise the autofixable findings into a stable plan
+    # Categorise the autofixable findings into a stable plan. A stage's Steps
+    # are the commands it runs, as data, so that New-MsixRemediationPlan can keep
+    # them. A stage that declares files in the package has a script block that
+    # returns them: which files are left ($payload) is known when it starts.
     $plan = [System.Collections.Generic.List[object]]::new()
 
     $byCat = @{}
@@ -538,7 +609,7 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'RemoveUninstallers'
             Reason = 'Findings include uninstaller-looking files and/or leftover Uninstall registry keys'
-            Action = { Remove-MsixUninstallerArtifact -PackagePath $current -SkipSigning }
+            Steps  = @(@{ Cmdlet = 'Remove-MsixUninstallerArtifact'; Args = @{} })
         })
     }
 
@@ -547,7 +618,7 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'RemoveUpdaters'
             Reason = 'Findings include auto-updater binaries or scheduled-task XMLs'
-            Action = { Remove-MsixUpdaterArtifact -PackagePath $current -SkipSigning }
+            Steps  = @(@{ Cmdlet = 'Remove-MsixUpdaterArtifact'; Args = @{} })
         })
     }
 
@@ -556,7 +627,7 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'RemovePsfForIsolation'
             Reason = 'App isolation was requested and PSF launchers cannot run in an AppContainer'
-            Action = { Remove-MsixPsf -PackagePath $current -SkipSigning }
+            Steps  = @(@{ Cmdlet = 'Remove-MsixPsf'; Args = @{} })
         })
     }
 
@@ -585,7 +656,7 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'InstalledLocationVirtualization'
             Reason = "Let the app write in its own folder ($($writes -join '; '))"
-            Action = { Set-MsixInstalledLocationVirtualization -PackagePath $current -SkipSigning }
+            Steps  = @(@{ Cmdlet = 'Set-MsixInstalledLocationVirtualization'; Args = @{} })
         })
     }
 
@@ -611,18 +682,15 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddPackagedServices'
                 Reason = "Declare $($capturedServiceEntries.Count) Windows service(s) via desktop6:Service"
-                Action = {
+                Steps  = {
                     # ONE manifest mutation for every service (one repack, not
                     # one per service). A service whose executable an earlier
                     # stage removed (RemoveUpdaters takes maintenanceservice.exe,
                     # GoogleUpdate.exe, ...) is skipped: declaring it would hand
                     # MakeAppx a manifest naming a missing file.
-                    $payload  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($file in @(_MsixGetPackagePayloadPath -PackagePath $current)) { [void]$payload.Add($file) }
                     $services = [System.Collections.Generic.List[object]]::new()
                     foreach ($svc in $capturedServiceEntries) {
-                        $exeKey = _MsixNormalizePackagePath -Path ([string]$svc.VfsExecutable)
-                        if ($exeKey -and -not $payload.Contains($exeKey)) {
+                        if ($svc.VfsExecutable -and -not (_MsixTestStageFile -Payload $payload -Path $svc.VfsExecutable)) {
                             Write-MsixLog -Level Info -Message "AddPackagedServices: skipping service '$($svc.Name)': its executable '$($svc.VfsExecutable)' is no longer in the package (an earlier stage removed it, or its registry path does not map to the payload)."
                             continue
                         }
@@ -641,7 +709,7 @@ function Invoke-MsixAutoFixFromAnalysis {
                         }
                     }
                     if ($services.Count -gt 0) {
-                        Add-MsixService -PackagePath $current -Services $services.ToArray() -SkipSigning
+                        @{ Cmdlet = 'Add-MsixService'; Args = @{ Services = $services.ToArray() } }
                     } else {
                         Write-MsixLog -Level Info -Message 'AddPackagedServices: no service left to declare.'
                     }
@@ -664,12 +732,11 @@ function Invoke-MsixAutoFixFromAnalysis {
                 $plan.Add([pscustomobject]@{
                     Stage  = 'DeclarePackageCertificates'
                     Reason = "Declare $($capturedCertEntries.Count) bundled certificate(s) into the $capturedCertStore store via windows.certificates"
-                    Action = {
-                        # All certificates in ONE manifest mutation (one repack).
-                        Add-MsixPackageCertificate -PackagePath $current `
-                            -CertificatePath @($capturedCertEntries | ForEach-Object { [string]$_.RelativePath }) `
-                            -StoreName $capturedCertStore -SkipSigning
-                    }
+                    # All certificates in ONE manifest mutation (one repack).
+                    Steps  = @(@{ Cmdlet = 'Add-MsixPackageCertificate'; Args = @{
+                        CertificatePath = @($capturedCertEntries | ForEach-Object { [string]$_.RelativePath })
+                        StoreName       = $capturedCertStore
+                    } })
                 })
             }
         } else {
@@ -691,61 +758,28 @@ function Invoke-MsixAutoFixFromAnalysis {
             }
             $runtimeEntries = @($bundledRuntimes | Where-Object { $_.CanAutoFix })
             if ($runtimeEntries) {
-                $capturedRuntimes    = $runtimeEntries
-                $capturedFwName      = $RuntimeFrameworkName
-                $capturedFwVersion   = $RuntimeFrameworkMinVersion
-                $capturedFwPublisher = $RuntimeFrameworkPublisher
+                $kind = @($runtimeEntries | Select-Object -First 1).Kind
+                $runtimePreset = 'None'
+                if ($kind -in 'Java', 'DotNet') { $runtimePreset = $kind }
+                if ($chromiumPsfTarget -and $runtimePreset -ne 'None') {
+                    # The JAVA_HOME / DOTNET_ROOT wiring is a PSF fixup:
+                    # declare the dependency alone.
+                    Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'DeduplicateBundledRuntime' -Target $chromiumPsfTarget)
+                    $runtimePreset = 'None'
+                }
                 $plan.Add([pscustomobject]@{
                     Stage  = 'DeduplicateBundledRuntime'
-                    Reason = "Strip $($capturedRuntimes.Count) bundled runtime(s) and depend on framework $capturedFwName >= $capturedFwVersion"
-                    Action = {
-                        # 1) Strip each detected runtime folder from the payload.
-                        $capturedStripRoots = @($capturedRuntimes | ForEach-Object { $_.RuntimeRoot })
-                        $null = _MsixMutatePackage -PackagePath $current -Operation 'strip-runtime' `
-                            -SkipSigning -NoChangeMessage 'No bundled runtime folders found to strip.' `
-                            -Mutator {
-                                param($workspace)
-                                $removed = 0
-                                foreach ($root in $capturedStripRoots) {
-                                    $full = Join-Path -Path $workspace -ChildPath $root
-                                    if (-not (Test-Path -LiteralPath $full)) { continue }
-                                    # Through the shared removal helper, so a manifest
-                                    # declaration that named a file in the runtime (an
-                                    # Extension, a COM server, a LoaderSearchPathEntry
-                                    # on one of its folders) goes with it, and an
-                                    # Application's own Executable stays.
-                                    $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue |
-                                        ForEach-Object { $_.FullName.Substring($workspace.Length + 1) })
-                                    $strip = _MsixRemoveWorkspaceFile -Workspace $workspace -RelativePath $files
-                                    if ((Test-Path -LiteralPath $full) -and
-                                        -not @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue).Count) {
-                                        [IO.Directory]::Delete($full, $true)   # only empty folders were left
-                                    }
-                                    if ($strip.Removed.Count -eq 0) { continue }
-                                    $removed++
-                                    $keptNote = ''
-                                    if ($strip.Kept.Count) { $keptNote = " ($($strip.Kept.Count) file(s) kept: the manifest needs them)" }
-                                    Write-MsixLog -Level Info -Message "Stripped bundled runtime: $root$keptNote"
-                                }
-                                if ($removed -eq 0) { return $null }
-                                @{ RuntimesStripped = $removed }
-                            }
-                        # 2) Wire the framework dependency (+ env preset per Kind).
-                        $kind = @($capturedRuntimes | Select-Object -First 1).Kind
-                        $runtimePreset = 'None'
-                        if ($kind -in 'Java', 'DotNet') { $runtimePreset = $kind }
-                        if ($chromiumPsfTarget -and $runtimePreset -ne 'None') {
-                            # The JAVA_HOME / DOTNET_ROOT wiring is a PSF fixup:
-                            # declare the dependency alone.
-                            Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'DeduplicateBundledRuntime' -Target $chromiumPsfTarget)
-                            $runtimePreset = 'None'
-                        }
-                        Add-MsixRuntimeDependency -PackagePath $current `
-                            -FrameworkName $capturedFwName `
-                            -FrameworkMinVersion $capturedFwVersion `
-                            -FrameworkPublisher $capturedFwPublisher `
-                            -Runtime $runtimePreset -SkipSigning
-                    }
+                    Reason = "Strip $($runtimeEntries.Count) bundled runtime(s) and depend on framework $RuntimeFrameworkName >= $RuntimeFrameworkMinVersion"
+                    Steps  = @(
+                        @{ Cmdlet = '_MsixRemoveBundledRuntime'; Args = @{ RuntimeRoot = @($runtimeEntries | ForEach-Object { $_.RuntimeRoot }) } }
+                        # The framework dependency, and the variable that points to it.
+                        @{ Cmdlet = 'Add-MsixRuntimeDependency'; Args = @{
+                            FrameworkName       = $RuntimeFrameworkName
+                            FrameworkMinVersion = $RuntimeFrameworkMinVersion
+                            FrameworkPublisher  = $RuntimeFrameworkPublisher
+                            Runtime             = $runtimePreset
+                        } }
+                    )
                 })
             }
         } else {
@@ -760,18 +794,16 @@ function Invoke-MsixAutoFixFromAnalysis {
         } elseif ($chromiumPsfTarget) {
             Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'PluginDirectory' -Target $chromiumPsfTarget)
         } else {
-            $capturedPluginDirs = $pluginDirs
             $plan.Add([pscustomobject]@{
                 Stage  = 'PluginDirectory'
-                Reason = "PSF FileRedirection for $($capturedPluginDirs.Count) extension folder(s): $($capturedPluginDirs -join ', ')"
-                Action = {
-                    $fixups = @(foreach ($d in $capturedPluginDirs) {
+                Reason = "PSF FileRedirection for $($pluginDirs.Count) extension folder(s): $($pluginDirs -join ', ')"
+                Steps  = @(@{ Cmdlet = 'Add-MsixPsfV2'; Args = @{
+                    Fixups = @(foreach ($d in $pluginDirs) {
                         # Normalise '\' to '/' for the PSF base path; '.*' covers
                         # everything underneath since plugin payloads vary.
                         New-MsixPsfFileRedirectionConfig -Base ($d -replace '\\','/') -Patterns '.*'
                     })
-                    Add-MsixPsfV2 -PackagePath $current -Fixups $fixups -SkipSigning
-                }
+                } })
             })
         }
     }
@@ -780,11 +812,12 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'StartupTask'
                 Reason = 'Replace HKLM\Run autostart with windows.startupTask'
-                Action = {
-                    Add-MsixStartupTask -PackagePath $current `
-                        -AppId $StartupTaskAppId -TaskId "$StartupTaskAppId-AutoStart" `
-                        -DisplayName $StartupTaskName -Enabled $true -SkipSigning
-                }
+                Steps  = @(@{ Cmdlet = 'Add-MsixStartupTask'; Args = @{
+                    AppId       = $StartupTaskAppId
+                    TaskId      = "$StartupTaskAppId-AutoStart"
+                    DisplayName = $StartupTaskName
+                    Enabled     = $true
+                } })
             })
         } else {
             Write-MsixLog -Level Warning -Message 'Skipping StartupTask: -StartupTaskAppId and -StartupTaskName are required.'
@@ -795,7 +828,7 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'LoaderSearchPathOverride'
                 Reason = 'Replace DLL load failures with manifest declaration'
-                Action = { Add-MsixLoaderSearchPathOverride -PackagePath $current -Paths $LoaderPaths -SkipSigning }
+                Steps  = @(@{ Cmdlet = 'Add-MsixLoaderSearchPathOverride'; Args = @{ Paths = $LoaderPaths } })
             })
         } else {
             Write-MsixLog -Level Warning -Message 'Skipping LoaderSearchPathOverride: -LoaderPaths is required.'
@@ -807,7 +840,7 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'RemoveDesktopShortcuts'
             Reason = 'Package ships .lnk files under VFS desktop folders'
-            Action = { Remove-MsixDesktopShortcut -PackagePath $current -SkipSigning }
+            Steps  = @(@{ Cmdlet = 'Remove-MsixDesktopShortcut'; Args = @{} })
         })
     }
 
@@ -816,12 +849,10 @@ function Invoke-MsixAutoFixFromAnalysis {
         $plan.Add([pscustomobject]@{
             Stage  = 'AddFontExtension'
             Reason = 'Package ships font files not registered via uap4:SharedFonts'
-            Action = {
-                $fonts = Get-MsixFontCandidate -PackagePath $current
-                if ($fonts) {
-                    $fontPaths = @($fonts | Select-Object -ExpandProperty Path)
-                    Add-MsixFontExtension -PackagePath $current -FontPaths $fontPaths -SkipSigning
-                }
+            Steps  = {
+                # What Get-MsixFontCandidate finds, without unpacking the package.
+                $fontPaths = @($payload | Where-Object { $_ -match '\.(ttf|otf|ttc)$' } | Sort-Object | ForEach-Object { $_.Replace('\', '/') })
+                if ($fontPaths) { @{ Cmdlet = 'Add-MsixFontExtension'; Args = @{ FontPaths = $fontPaths } } }
             }
         })
     }
@@ -834,7 +865,7 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddCapabilityHints'
                 Reason = "PE-import hints suggest capabilities: $($capHintNames -join ', ')"
-                Action = { Add-MsixCapability -PackagePath $current -Names $capHintNames -SkipSigning }
+                Steps  = @(@{ Cmdlet = 'Add-MsixCapability'; Args = @{ Names = $capHintNames } })
             })
         }
     }
@@ -871,17 +902,12 @@ function Invoke-MsixAutoFixFromAnalysis {
             }
         })
         if ($nestedPaths) {
-            # One stage for all of them: an Action runs after the plan is
-            # complete, so in one stage per package every Action would see the
-            # last path of a loop.
             $plan.Add([pscustomobject]@{
                 Stage  = 'ImportSparseShellExtension'
                 Reason = "Merge nested package(s) '$($nestedPaths -join "', '")' into outer manifest"
-                Action = {
-                    foreach ($nestedPath in $nestedPaths) {
-                        Import-MsixSparseShellExtension -PackagePath $current -NestedPackagePath $nestedPath -SkipSigning
-                    }
-                }
+                Steps  = @(foreach ($nestedPath in $nestedPaths) {
+                    @{ Cmdlet = 'Import-MsixSparseShellExtension'; Args = @{ NestedPackagePath = $nestedPath } }
+                })
             })
         }
     }
@@ -900,23 +926,19 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddLegacyContextMenu'
                 Reason = "Register $($capturedShellEntries.Count) shellex COM handler(s) via desktop4/desktop5"
-                Action = {
+                Steps  = {
                     # Never declare a DLL an earlier stage removed.
-                    $payload = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($file in @(_MsixGetPackagePayloadPath -PackagePath $current)) { [void]$payload.Add($file) }
                     foreach ($entry in $capturedShellEntries) {
-                        $dllKey = _MsixNormalizePackagePath -Path ([string]$entry.VfsDllPath)
-                        if (-not $dllKey -or -not $payload.Contains($dllKey)) {
+                        if (-not (_MsixTestStageFile -Payload $payload -Path $entry.VfsDllPath)) {
                             Write-MsixLog -Level Warning -Message "AddLegacyContextMenu: skipping the '$($entry.HandlerName)' handler on '$($entry.Target)': its DLL '$($entry.VfsDllPath)' is no longer in the package."
                             continue
                         }
-                        $ft = @(if ($entry.Target -eq '*') { '*' } else { $entry.Target })
-                        Add-MsixLegacyContextMenu -PackagePath $current `
-                            -ShellExtDll $entry.VfsDllPath `
-                            -Clsid $entry.Clsid `
-                            -DisplayName $entry.HandlerName `
-                            -FileTypes $ft `
-                            -SkipSigning
+                        @{ Cmdlet = 'Add-MsixLegacyContextMenu'; Args = @{
+                            ShellExtDll = $entry.VfsDllPath
+                            Clsid       = $entry.Clsid
+                            DisplayName = $entry.HandlerName
+                            FileTypes   = @($entry.Target)
+                        } }
                     }
                 }
             })
@@ -930,10 +952,9 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'StripLegacyShellRegistry'
                 Reason = "Remove old Registry.dat shell/shellex entries for $($capturedShellEntries.Count) handler(s) so they don't double-register alongside the new desktop4 declaration"
-                Action = {
-                    Remove-MsixShellRegistryArtifact -PackagePath $current `
-                        -Entries $capturedShellEntries -SkipSigning
-                }
+                Steps  = @(@{ Cmdlet = 'Remove-MsixShellRegistryArtifact'; Args = @{
+                    Entries = @($capturedShellEntries | ForEach-Object { @{ Target = $_.Target; HandlerName = $_.HandlerName; Clsid = $_.Clsid } })
+                } })
             })
         } else {
             Write-MsixLog -Level Info -Message "ShellExt: CLSID/VFS DLL path could not be resolved (the bundled DLL may not be Authenticode-stamped with the CLSID, or the package omits the COM class registration). Call Add-MsixLegacyContextMenu manually with the CLSID and -ShellExtDll path."
@@ -961,7 +982,7 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddShellHandlerExtensions'
                 Reason = "Declare $($capturedHandlerEntries.Count) preview/property/thumbnail handler(s)"
-                Action = {
+                Steps  = {
                     # ONE manifest mutation for every handler. One call per
                     # entry unpacked and repacked the whole package per file
                     # type: K-Lite Codec Pack's 83 thumbnail/property handlers
@@ -971,12 +992,9 @@ function Invoke-MsixAutoFixFromAnalysis {
                     # cmdlet would reject, or whose DLL an earlier stage
                     # removed, is skipped with a warning instead of failing
                     # every other handler with it.
-                    $payload = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($file in @(_MsixGetPackagePayloadPath -PackagePath $current)) { [void]$payload.Add($file) }
                     $handlers = [System.Collections.Generic.List[object]]::new()
                     foreach ($entry in $capturedHandlerEntries) {
-                        $dllKey = _MsixNormalizePackagePath -Path ([string]$entry.VfsDllPath)
-                        if (-not $dllKey -or -not $payload.Contains($dllKey)) {
+                        if (-not (_MsixTestStageFile -Payload $payload -Path $entry.VfsDllPath)) {
                             Write-MsixLog -Level Warning -Message "AddShellHandlerExtensions: skipping the $($entry.Kind) handler for '$($entry.FileType)': its DLL '$($entry.VfsDllPath)' is no longer in the package."
                             continue
                         }
@@ -995,7 +1013,7 @@ function Invoke-MsixAutoFixFromAnalysis {
                         }
                     }
                     if ($handlers.Count -gt 0) {
-                        Add-MsixShellHandlerExtension -PackagePath $current -Handlers $handlers.ToArray() -SkipSigning
+                        @{ Cmdlet = 'Add-MsixShellHandlerExtension'; Args = @{ Handlers = $handlers.ToArray() } }
                     }
                 }
             })
@@ -1023,24 +1041,21 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddComServer'
                 Reason = "Declare $($capturedComServers.Count) bundled COM InProcessServer(s) in the manifest"
-                Action = {
+                Steps  = {
                     # Never declare a DLL an earlier stage removed.
-                    $payload = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($file in @(_MsixGetPackagePayloadPath -PackagePath $current)) { [void]$payload.Add($file) }
                     $serverSpecs = @(foreach ($server in $capturedComServers) {
-                        $dllKey = _MsixNormalizePackagePath -Path ([string]$server.VfsDllPath)
-                        if (-not $dllKey -or -not $payload.Contains($dllKey)) {
+                        if (-not (_MsixTestStageFile -Payload $payload -Path $server.VfsDllPath)) {
                             Write-MsixLog -Level Warning -Message "AddComServer: skipping COM class $($server.Clsid): its DLL '$($server.VfsDllPath)' is no longer in the package."
                             continue
                         }
-                        if ($dllKey -notmatch '\.dll$') {
+                        if ($server.VfsDllPath -notmatch '\.dll\s*$') {
                             Write-MsixLog -Level Warning -Message "AddComServer: skipping COM class $($server.Clsid): the manifest accepts only a .dll as its server, not '$($server.VfsDllPath)'."
                             continue
                         }
                         @{ Clsid = $server.Clsid; VfsDllPath = $server.VfsDllPath; ThreadingModel = $server.ThreadingModel }
                     })
                     if ($serverSpecs.Count -gt 0) {
-                        Add-MsixComServerExtension -PackagePath $current -Servers $serverSpecs -SkipSigning
+                        @{ Cmdlet = 'Add-MsixComServerExtension'; Args = @{ Servers = $serverSpecs } }
                     }
                 }
             })
@@ -1064,7 +1079,7 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddAliases'
                 Reason = "Register AppExecutionAlias for $($capturedAliasIds.Count) app(s): $($capturedAliasIds -join ', ')"
-                Action = { Add-MsixAlias -PackagePath $current -AppIds $capturedAliasIds -SkipSigning }
+                Steps  = @(@{ Cmdlet = 'Add-MsixAlias'; Args = @{ AppIds = $capturedAliasIds } })
             })
         }
     }
@@ -1078,12 +1093,10 @@ function Invoke-MsixAutoFixFromAnalysis {
                 $plan.Add([pscustomobject]@{
                     Stage  = 'AddVcRuntimePackageDependency'
                     Reason = "Declare framework dependency $capturedDependencyName >= $capturedDependencyMinVersion"
-                    Action = {
-                        Add-MsixPackageDependency -PackagePath $current `
-                            -Name $capturedDependencyName `
-                            -MinVersion $capturedDependencyMinVersion `
-                            -SkipSigning
-                    }
+                    Steps  = @(@{ Cmdlet = 'Add-MsixPackageDependency'; Args = @{
+                        Name       = $capturedDependencyName
+                        MinVersion = $capturedDependencyMinVersion
+                    } })
                 })
             } else {
                 Write-MsixLog -Level Warning -Message 'Skipping VcRuntime PackageDependency: -VcRuntimeMinVersion is required.'
@@ -1093,7 +1106,7 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'BundleVcRuntimes'
                 Reason = 'Package references VC runtime DLLs that are not bundled'
-                Action = { Add-MsixVcRuntimeBundle -PackagePath $current -SourceFolder $VcRuntimeSourceFolder -SkipSigning }
+                Steps  = @(@{ Cmdlet = 'Add-MsixVcRuntimeBundle'; Args = @{ SourceFolder = $VcRuntimeSourceFolder } })
             })
         } else {
             Write-MsixLog -Level Warning -Message 'Skipping VcRuntime bundle: -VcRuntimeSourceFolder is required.'
@@ -1105,24 +1118,16 @@ function Invoke-MsixAutoFixFromAnalysis {
         if ($byCat.ContainsKey('IsolationBlockedByComServer') -and -not $RemoveComServerForIsolation) {
             Write-MsixLog -Level Warning -Message 'Skipping AppIsolation: report contains windows.comServer and -RemoveComServerForIsolation was not supplied.'
         } else {
-            $capturedIsolationMode = $IsolationMode
-            $capturedIsolationCapabilities = $IsolationCapabilities
-            $capturedIsolationAppId = $IsolationAppId
-            $capturedRemoveComServer = [bool]$RemoveComServerForIsolation
+            $isoArgs = @{
+                Mode            = $IsolationMode
+                RemoveComServer = [bool]$RemoveComServerForIsolation
+            }
+            if ($IsolationCapabilities) { $isoArgs['Capabilities'] = $IsolationCapabilities }
+            if ($IsolationAppId)        { $isoArgs['AppId']        = $IsolationAppId }
             $plan.Add([pscustomobject]@{
                 Stage  = 'AddAppIsolation'
-                Reason = "Apply Add-MsixAppIsolation ($capturedIsolationMode)"
-                Action = {
-                    $isoArgs = @{
-                        PackagePath     = $current
-                        Mode            = $capturedIsolationMode
-                        RemoveComServer = $capturedRemoveComServer
-                        SkipSigning     = $true
-                    }
-                    if ($capturedIsolationCapabilities) { $isoArgs['Capabilities'] = $capturedIsolationCapabilities }
-                    if ($capturedIsolationAppId)        { $isoArgs['AppId']        = $capturedIsolationAppId }
-                    Add-MsixAppIsolation @isoArgs
-                }
+                Reason = "Apply Add-MsixAppIsolation ($IsolationMode)"
+                Steps  = @(@{ Cmdlet = 'Add-MsixAppIsolation'; Args = $isoArgs })
             })
         }
     }
@@ -1151,13 +1156,34 @@ function Invoke-MsixAutoFixFromAnalysis {
             $plan.Add([pscustomobject]@{
                 Stage  = 'InjectPsf'
                 Reason = "Apply $($kept.Count) PSF fixup(s) from analysis"
-                Action = { Add-MsixPsfV2 -PackagePath $current -Fixups $kept -SkipSigning }
+                Steps  = @(@{ Cmdlet = 'Add-MsixPsfV2'; Args = @{ Fixups = $kept } })
+            })
+        }
+    }
+
+    # PSF's fixups need the VC++ runtime as well, so it is bundled after the
+    # stages that add PSF, and also when only PSF needs it.
+    if ($VcRuntimeSourceFolder -and -not $VcRuntimeAsPackageDependency) {
+        $bundle = @($plan | Where-Object Stage -eq 'BundleVcRuntimes') | Select-Object -First 1
+        if ($bundle) {
+            [void]$plan.Remove($bundle)
+            $plan.Add($bundle)
+        } elseif (@($plan | Where-Object { $_.Steps -isnot [scriptblock] } | ForEach-Object { $_.Steps } |
+                Where-Object { $_.Cmdlet -eq 'Add-MsixPsfV2' -or ($_.Cmdlet -eq 'Add-MsixRuntimeDependency' -and $_.Args['Runtime'] -ne 'None') })) {
+            $plan.Add([pscustomobject]@{
+                Stage  = 'BundleVcRuntimes'
+                Reason = 'The PSF fixups need the VC runtime'
+                Steps  = @(@{ Cmdlet = 'Add-MsixVcRuntimeBundle'; Args = @{ SourceFolder = $VcRuntimeSourceFolder } })
             })
         }
     }
 
     if (-not $plan -or -not $plan.Count) {
         Write-MsixLog -Level Info -Message 'Nothing actionable in the report. Either no findings or all need manual parameters.'
+        if ($OutputPath -and -not $DryRun) {
+            _MsixCopyUnchangedPackage -PackagePath $PackagePath -OutputPath $OutputPath -SkipSigning:$SkipSigning -Pfx $Pfx -PfxPassword $PfxPassword
+            $PackagePath = $OutputPath
+        }
         return [pscustomobject]@{
             PackagePath = $PackagePath
             Plan        = @()
@@ -1172,6 +1198,15 @@ function Invoke-MsixAutoFixFromAnalysis {
     }
 
     if ($DryRun) {
+        # Without the files that the removing stages will take.
+        $gone = @(
+            if (@($plan | Where-Object Stage -eq 'RemoveUninstallers')) { @($Report.Findings | Where-Object Category -eq 'UninstallerArtifact').Evidence }
+            if (@($plan | Where-Object Stage -eq 'RemoveUpdaters'))     { @($Report.Findings | Where-Object Category -eq 'UpdaterArtifact').Evidence }
+        )
+        $payload = _MsixGetStagePayload -PackagePath $PackagePath -Except $gone
+        foreach ($p in $plan) {
+            if ($p.Steps -is [scriptblock]) { $p.Steps = @(& $p.Steps) }
+        }
         return [pscustomobject]@{
             PackagePath = $PackagePath
             Plan        = $plan
@@ -1188,7 +1223,14 @@ function Invoke-MsixAutoFixFromAnalysis {
 
     foreach ($p in $plan) {
         Write-MsixLog -Level Info -Message "==> $($p.Stage)"
-        & $p.Action
+        if ($p.Steps -is [scriptblock]) {
+            $payload = _MsixGetStagePayload -PackagePath $current
+            $p.Steps = @(& $p.Steps)
+        }
+        foreach ($step in $p.Steps) {
+            $stepArgs = $step.Args
+            $null = & $step.Cmdlet -PackagePath $current @stepArgs -SkipSigning
+        }
     }
 
     if (-not $SkipSigning) {

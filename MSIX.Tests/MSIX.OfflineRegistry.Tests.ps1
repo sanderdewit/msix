@@ -78,6 +78,31 @@ Describe 'Offline registry (offreg.dll) helpers' -Tag 'OfflineRegistry' {
         $result | Should -BeOfType ([int])
     }
 
+    It 'Writes the DWORD <Given> as the bits <Bits>' -ForEach @(
+        @{ Given = 4294967295L; Bits = 'FFFFFFFF' }
+        @{ Given = [uint32]2147483648L; Bits = '80000000' }
+        @{ Given = -1; Bits = 'FFFFFFFF' }                      # what 0xFFFFFFFF is in PowerShell
+        @{ Given = 0; Bits = '00000000' }
+        @{ Given = '2147483649'; Bits = '80000001' }
+    ) {
+        $file = Join-Path $TestDrive 'dword.dat'
+        $read = & (Get-Module MSIX) {
+            param($path, $value)
+            $hive = _MsixCreateOfflineHive
+            try {
+                _MsixOfflineSetValueDword -Key $hive -Name 'V' -Value $value
+                $null = _MsixOfflineSaveHive -Hive $hive -Path $path
+            } finally { _MsixCloseOfflineHive -Hive $hive }
+            _MsixWithOfflineHive -Path $path -ScriptBlock { param($h) _MsixOfflineGetValue -Parent $h -SubKey '' -Name 'V' }
+        } $file $Given
+        Remove-Item -LiteralPath $file -Force
+        '{0:X8}' -f $read | Should -Be $Bits
+    }
+
+    It 'Refuses a number that does not fit in a DWORD: <_>' -ForEach 4294967296L, -2147483649L {
+        { & (Get-Module MSIX) { param($v) _MsixOfflineSetValueDword -Key ([IntPtr]::Zero) -Name 'V' -Value $v } $_ } | Should -Throw '*Value*'
+    }
+
     It 'Reads a REG_EXPAND_SZ value (raw, not expanded)' {
         $result = & (Get-Module MSIX) {
             param($p)

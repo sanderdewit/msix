@@ -139,12 +139,12 @@ Verifies `Add-MsixAlias` writes a valid `uap3:AppExecutionAlias`.
 ```powershell
 Add-MsixAlias `
     -PackagePath 'C:\lab\TestApp.msix' `
-    -AppId       'App' `
-    -ExecutableName 'lab.exe' `
+    -AppIds      'App' `
     -OutputPath  'C:\lab\TestApp-alias.msix'
 ```
 
-Install. From `cmd` or `pwsh`: `lab.exe`. The packaged executable should launch.
+Install. From `cmd` or `pwsh`, type the name of the app's program, such as
+`testapp.exe`. The packaged executable should launch.
 
 ### Expected
 
@@ -380,26 +380,19 @@ Verifies the end-to-end self-sign + sandbox bootstrap.
 ### Steps
 
 ```powershell
-$cert = New-MsixSelfSignedCertificate `
-    -Subject 'CN=Lab Test, O=Lab, C=NL' `
-    -OutputPath 'C:\lab\cert\'
+Start-MsixSandbox -DropFolder 'C:\lab' -PackageName 'App.msix' -AutoSign
 
-# Update the package Publisher to match
-$pw = ConvertTo-SecureString 'temp' -AsPlainText -Force
-Update-MsixSigner -PackagePath 'C:\lab\App.msix' `
-    -Pfx $cert.PfxPath -PfxPassword $cert.Password `
-    -OutputPath 'C:\lab\App-selfsigned.msix'
-
-Invoke-MsixSelfSign -PackagePath 'C:\lab\App-selfsigned.msix'
+Get-ChildItem Cert:\CurrentUser\My | Where-Object FriendlyName -eq 'MSIX Debug Self-Signed'
 ```
 
 ### Expected
 
-- A self-signed cert is generated and installed into both
-  CurrentUser\My and LocalMachine\Root (with a clear prompt).
-- The package's Identity.Publisher matches the cert Subject.
-- A Windows Sandbox session opens with the package preloaded and DebugView
-  running.
+- A self-signed certificate is made for the package's own publisher, and the
+  package is signed with it.
+- The last command shows nothing: neither the certificate nor its private key
+  stays in the store of this PC, and nothing here trusts it.
+- A Windows Sandbox session opens, trusts the certificate and installs the
+  package, with DebugView running.
 
 ---
 
@@ -483,12 +476,10 @@ $origHash = (Get-FileHash 'C:\lab\App.msix').Hash
 Set-MsixFileSystemWriteVirtualization `
     -PackagePath 'C:\lab\App.msix' `
     -UnsignedOutputPath 'C:\lab\App-preview.msix' `
-    -SaveManifestTo 'C:\lab\preview-manifest.xml' `
     -WhatIf
 
 $afterHash = (Get-FileHash 'C:\lab\App.msix').Hash
 $origHash | Should -Be $afterHash
-Test-Path 'C:\lab\preview-manifest.xml' | Should -BeTrue
 ```
 
 ### Expected

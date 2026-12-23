@@ -17,7 +17,6 @@ Describe 'Playbook bus' -Tag 'Playbooks' {
             $pb = Get-MsixPlaybook | Where-Object Name -eq 'Notepad++'
             $pb | Should -Not -BeNullOrEmpty
             $pb.Steps.Count | Should -BeGreaterThan 0
-            $pb.Match.IdentityName | Should -Match 'Notepad'
         }
 
         It 'Loaded playbook objects carry the MsixPlaybook PSTypeName' {
@@ -63,6 +62,23 @@ Describe 'Playbook bus' -Tag 'Playbooks' {
         It 'Find-MsixPlaybook matches the Notepad++ playbook on a Notepad manifest' {
             $matched = Find-MsixPlaybook -PackagePath $script:ManifestPath
             $matched.Name | Should -Contain 'Notepad++'
+        }
+
+        It 'Matches a package that someone made with their own identity and certificate' {
+            $path = Join-Path $script:TmpHive 'own\AppxManifest.xml'
+            $null = New-Item -ItemType Directory -Path (Split-Path $path)
+            $xml = [IO.File]::ReadAllText($script:ManifestPath)
+            $xml = $xml.Replace('Name="Notepad" Publisher="CN=&quot;Notepad++ Team&quot;"', 'Name="Contoso.Editor" Publisher="CN=Contoso"')
+            $xml | Should -Match 'CN=Contoso'
+            [IO.File]::WriteAllText($path, $xml)
+            (Find-MsixPlaybook -PackagePath $path).Name | Should -Contain 'Notepad++'
+        }
+
+        It 'Does not match a package without the program' {
+            $path = Join-Path $script:TmpHive 'other\AppxManifest.xml'
+            $null = New-Item -ItemType Directory -Path (Split-Path $path)
+            [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($script:ManifestPath).Replace('notepad++.exe', 'mynotepad++.exe'))
+            (Find-MsixPlaybook -PackagePath $path).Name | Should -Not -Contain 'Notepad++'
         }
     }
 

@@ -5,6 +5,35 @@ field in `MSIX.psd1` is constrained to PSGallery's 10,600-character
 limit and carries only the current version's highlights — everything
 older lives here.
 
+## v0.75.12 - 2026-12-23 — Certificates and private keys that stayed behind
+
+### Fixed
+
+- **`New-MsixSelfSignedCertificate` left a copy of every certificate in `Cert:\CurrentUser\CA`**, the
+  store for intermediate certificates. Windows puts one there as soon as a certificate is made. It is
+  removed now, also with `-KeepInStore`. Copies that older versions left stay there. They have no
+  private key and nothing trusts them. This shows them:
+  `Get-ChildItem Cert:\CurrentUser\CA | Where-Object Subject -eq '<publisher of the package>'`
+- **`Invoke-MsixSigning -Signer SignerSignEx` left the private key of the `.pfx` file in the user's
+  profile**, where any program of that user could sign with it. Since 0.74.0 it was deleted, but only on
+  PowerShell 7 and only for an RSA key in a CNG provider. On Windows PowerShell 5.1 it always stayed. The
+  certificate is removed together with its private key now. When it was in the user's store already, that
+  one signs, and nothing is imported.
+- **`Invoke-MsixSelfSign` and `Start-MsixSandbox -AutoSign` left the private key of their certificate
+  there too**: `signtool /f` does that. They sign with `SignerSignEx` now, so the password of the
+  `.pfx` file is no longer on a command line either.
+
+### Changed
+
+- With your own `.pfx` file and the default signer, `signtool.exe` itself still leaves a copy of the
+  private key in the user's profile, when it is a CNG key (seen with Windows SDK 10.0.26100 and
+  10.0.28000). The warning of `Invoke-MsixSigning` says so now.
+
+### Tests
+
+- Every test run left copies of its certificates too, and private keys. Tests remove both now
+  (`Remove-MsixTestCertificate`), and a new test checks that they do.
+
 ## v0.75.11 - 2026-12-23 — App isolation, measured on running apps
 
 Earlier versions only looked at the manifest. This time the packages were installed and started in

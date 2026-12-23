@@ -175,7 +175,7 @@ Describe 'Without -Pfx the certificate of the package''s publisher signs' -Tag '
             Set-MsixFileSystemWriteVirtualization -PackagePath $fx.PackagePath -Confirm:$false 6>$null
             (Get-AuthenticodeSignature -LiteralPath $fx.PackagePath).SignerCertificate.Thumbprint | Should -Be $made[0].Thumbprint
         } finally {
-            foreach ($cert in $made) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
+            foreach ($cert in $made) { Remove-MsixTestCertificate $cert.Thumbprint }
         }
     }
 }

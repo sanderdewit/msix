@@ -49,7 +49,9 @@ function Invoke-MsixSigning {
                                        WARNING: when -Pfx + -PfxPassword is
                                        used, the password is passed on the
                                        process command line which other
-                                       processes can read via WMI. For
+                                       processes can read via WMI, and
+                                       signtool can leave a copy of the private
+                                       key in the user's profile. For
                                        production secrets use TrustedSigning
                                        or AzureSignTool.
 
@@ -132,7 +134,8 @@ function Invoke-MsixSigning {
         only in-process to load the certificate into an ephemeral CurrentUser\My
         store entry; signtool then selects it by thumbprint (public), so the PFX
         password and path never appear on any process command line the way the
-        plain SignTool /f /p path exposes them. Requires -Pfx / -PfxPassword.
+        plain SignTool /f /p path exposes them. The entry is removed after
+        signing, with its private key. Requires -Pfx / -PfxPassword.
 
     .EXAMPLE
         # Local PFX (dev / self-signed)
@@ -223,7 +226,7 @@ function Invoke-MsixSigning {
     # when PackagePath does not yet exist (e.g. -WhatIf / staging scenarios).
     # Uses the real Warning stream so callers can capture it via -WarningVariable.
     if ($effectiveSigner -eq 'SignTool' -and $Pfx) {
-        Write-Warning 'SignTool /p exposes the PFX password on the process command line (visible to other processes via WMI). For mission-critical environments, use -Signer TrustedSigning.'
+        Write-Warning 'SignTool /p exposes the PFX password on the process command line (visible to other processes via WMI), and signtool can leave a copy of the private key in your user profile. For mission-critical environments, use -Signer TrustedSigning.'
     }
 
     $toolsRoot = Get-MsixToolsRoot
@@ -392,11 +395,9 @@ function Invoke-MsixSigning {
             $imported = $null
             try {
                 # Decrypt the password ONLY to build the cert; never a plain var
-                # on the command line. Exportable+PersistKeySet so signtool can
-                # use the private key from the store.
-                $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'PersistKeySet, Exportable'
-                $cert  = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-                    (Resolve-Path -LiteralPath $Pfx).Path, $PfxPassword, $flags)
+                # on the command line.
+                $file = (Resolve-Path -LiteralPath $Pfx).Path
+                $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($file, $PfxPassword)
                 if (-not $cert.HasPrivateKey) {
                     throw "The PFX '$Pfx' has no private key; it cannot be used to sign."
                 }
@@ -406,6 +407,11 @@ function Invoke-MsixSigning {
                 $store.Open('ReadWrite')
                 try {
                     if (-not $store.Certificates.Find('FindByThumbprint', $thumb, $false).Count) {
+                        # PersistKeySet writes the private key to the user's key
+                        # store, where signtool.exe can use it.
+                        $cert.Dispose()
+                        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'PersistKeySet, Exportable'
+                        $cert  = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($file, $PfxPassword, $flags)
                         $store.Add($cert)
                         $imported = $thumb
                     }
@@ -428,48 +434,15 @@ function Invoke-MsixSigning {
                 # Remove the ephemeral store entry we added (leave pre-existing
                 # certs of the same thumbprint alone).
                 if ($imported) {
-                    $store2 = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
-                    try {
-                        $store2.Open('ReadWrite')
-                        foreach ($c in @($store2.Certificates.Find('FindByThumbprint', $imported, $false))) {
-                            $store2.Remove($c)
-                        }
-                    } catch {
-                        Write-MsixLog -Level Warning -Message "Could not remove the temporary signing certificate ($imported) from CurrentUser\My: $($_.Exception.Message)"
-                    } finally {
-                        $store2.Close()
-                    }
-
-                    # SECURITY (issue #148): PersistKeySet above is REQUIRED (a
-                    # separate signtool.exe process must reach the private key),
-                    # but it also writes the key to the user's CNG/CAPI key store
-                    # and suppresses deletion on handle release. Removing the
-                    # certificate context does NOT remove the key container, so
-                    # every run used to deposit a copy of the organisation's
-                    # code-signing private key in the roaming profile - usable by
-                    # any later process running as that user, and extractable
-                    # because the key is also flagged Exportable. Delete it
-                    # explicitly here.
-                    try {
-                        if ($cert -and $cert.HasPrivateKey) {
-                            $key = $cert.PrivateKey
-                            if ($key -and $key.Key -and $key.Key.GetType().Name -eq 'CngKey') {
-                                $key.Key.Delete()
-                            } elseif ($key -and $key.PSObject.Properties['CspKeyContainerInfo']) {
-                                # Legacy CAPI: re-open with PersistKeyInCsp = $false
-                                # so releasing the provider deletes the container.
-                                $csp = [System.Security.Cryptography.CspParameters]::new(
-                                    $key.CspKeyContainerInfo.ProviderType,
-                                    $key.CspKeyContainerInfo.ProviderName,
-                                    $key.CspKeyContainerInfo.KeyContainerName)
-                                $csp.Flags = [System.Security.Cryptography.CspProviderFlags]::UseExistingKey
-                                $rsa = [System.Security.Cryptography.RSACryptoServiceProvider]::new($csp)
-                                $rsa.PersistKeyInCsp = $false
-                                $rsa.Clear()
-                            }
-                        }
-                    } catch {
-                        Write-MsixLog -Level Warning -Message "Could not delete the temporary private-key container for $imported. A copy of the signing key may remain in this user's key store: $($_.Exception.Message)"
+                    # SECURITY (issue #148): with -DeleteKey, or a copy of the
+                    # organisation's code-signing private key stays in the
+                    # user's profile, exportable, for every program of that user.
+                    # Splatted: CI's check for 5.1 does not know the parameters
+                    # of the Cert: drive.
+                    $remove = @{ LiteralPath = "Cert:\CurrentUser\My\$imported"; DeleteKey = $true; Force = $true; Confirm = $false; WhatIf = $false; ErrorAction = 'Stop' }
+                    try { Remove-Item @remove }
+                    catch {
+                        Write-MsixLog -Level Warning -Message "Could not remove the temporary signing certificate ($imported) from CurrentUser\My. A copy of the signing key may remain in this user's key store: $($_.Exception.Message)"
                     }
                 }
                 if ($cert) { $cert.Dispose() }
@@ -654,9 +627,8 @@ function New-MsixSelfSignedCertificate {
         TrustedPeople.
 
         The certificate is made in your own certificate store and removed from
-        it again, with its private key, once the files are there. A copy without
-        the private key stays in Cert:\CurrentUser\CA, where Windows puts one.
-        Use -KeepInStore for a tool that signs with a certificate from the store.
+        it again, with its private key, once the files are there. Use -KeepInStore
+        for a tool that signs with a certificate from the store.
 
     .PARAMETER PackagePath
         The .msix whose Publisher is read to use as the cert Subject.
@@ -742,6 +714,11 @@ function New-MsixSelfSignedCertificate {
             $remove = @{ LiteralPath = "Cert:\CurrentUser\My\$($cert.Thumbprint)"; DeleteKey = $true; Force = $true; Confirm = $false }
             Remove-Item @remove
         }
+        if ($cert) {
+            # Windows also puts a copy without the private key in the store for intermediate certificates.
+            $copy = "Cert:\CurrentUser\CA\$($cert.Thumbprint)"
+            if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -Confirm:$false }
+        }
     }
 
     Write-MsixLog -Level Info -Message "Cert PFX:  $pfxPath"
@@ -812,7 +789,8 @@ function Invoke-MsixSelfSign {
     if (-not $PSCmdlet.ShouldProcess($PackagePath, 'Self-sign with auto-generated cert')) { return }
 
     $cert = New-MsixSelfSignedCertificate -PackagePath $PackagePath
-    Invoke-MsixSigning -PackagePath $PackagePath -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword
+    # Not with signtool /f: that leaves the private key in the user's profile.
+    Invoke-MsixSigning -PackagePath $PackagePath -Signer SignerSignEx -Pfx $cert.PfxPath -PfxPassword $cert.PfxPassword
 
     return [pscustomobject]@{
         PackagePath = $PackagePath

@@ -44,6 +44,15 @@ Describe 'Module contract' -Tag 'ModuleContract' {
             ForEach-Object { "$($_.Name): $($_.Group.At -join ', ')" } | Should -BeNullOrEmpty
     }
 
+    It 'Every test removes the certificates that it makes, with the copy that Windows makes' {
+        # Nobody sees that copy, in CurrentUser\CA: a PC that runs these tests had hundreds of them.
+        $files = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.Tests.ps1' |
+            Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'New-SelfSignedCertificate' -SimpleMatch -Quiet })
+        $files.Count | Should -BeGreaterThan 3 -Because 'otherwise this test reads the wrong folder'
+        $files | Where-Object { -not (Select-String -LiteralPath $_.FullName -Pattern 'Remove-MsixTestCertificate' -SimpleMatch -Quiet) } |
+            ForEach-Object Name | Should -BeNullOrEmpty
+    }
+
     It 'Exports compatibility aliases from the packaged module' {
         $aliases = Get-Command -Module MSIX -CommandType Alias
 

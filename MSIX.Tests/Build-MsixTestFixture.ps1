@@ -46,6 +46,19 @@ function Test-MsixFixtureToolingAvailable {
     }
 }
 
+function Remove-MsixTestCertificate {
+    <#
+    .SYNOPSIS
+        Removes a certificate that a test made in CurrentUser\My, with its private
+        key, and the copy that Windows puts in CurrentUser\CA.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
+    param([Parameter(Mandatory)][string]$Thumbprint)
+    foreach ($store in 'My', 'CA') {
+        Remove-Item -LiteralPath "Cert:\CurrentUser\$store\$Thumbprint" -DeleteKey -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function New-MsixTestFixture {
     <#
     .SYNOPSIS

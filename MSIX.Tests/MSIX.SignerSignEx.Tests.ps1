@@ -38,7 +38,7 @@ Describe 'SignerSignEx backend (#17 / #126 / #77)' -Tag 'Signing' {
         $pfx = Join-Path $work 'c.pfx'
         $pw  = [System.Security.SecureString]::new(); 'p'.ToCharArray() | ForEach-Object { $pw.AppendChar($_) }; $pw.MakeReadOnly()
         Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
-        Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+        Remove-MsixTestCertificate $thumb
 
         Mock -ModuleName MSIX Get-MsixToolsRoot { $work }
         Mock -ModuleName MSIX Invoke-MsixProcess { [pscustomobject]@{ ExitCode = 0; StdOut = 'ok'; StdErr = '' } }
@@ -49,7 +49,7 @@ Describe 'SignerSignEx backend (#17 / #126 / #77)' -Tag 'Signing' {
             Invoke-MsixSigning -PackagePath $pkg -Signer SignerSignEx -Pfx $pfx -PfxPassword $pw
         } finally {
             # Belt-and-suspenders: ensure the temp store entry is gone.
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+            Remove-MsixTestCertificate $thumb
         }
 
         Should -Invoke -ModuleName MSIX Invoke-MsixProcess -Times 1 -ParameterFilter {
@@ -73,7 +73,7 @@ Describe 'SignerSignEx backend (#17 / #126 / #77)' -Tag 'Signing' {
         $pfx = Join-Path $work 'c.pfx'
         $pw  = [System.Security.SecureString]::new(); 'p'.ToCharArray() | ForEach-Object { $pw.AppendChar($_) }; $pw.MakeReadOnly()
         Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
-        Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+        Remove-MsixTestCertificate $thumb
 
         Mock -ModuleName MSIX Get-MsixToolsRoot { $work }
         Mock -ModuleName MSIX Invoke-MsixProcess { [pscustomobject]@{ ExitCode = 0; StdOut = 'ok'; StdErr = '' } }
@@ -82,34 +82,69 @@ Describe 'SignerSignEx backend (#17 / #126 / #77)' -Tag 'Signing' {
         try {
             Invoke-MsixSigning -PackagePath $pkg -Signer SignerSignEx -Pfx $pfx -PfxPassword $pw
         } finally {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+            Remove-MsixTestCertificate $thumb
         }
         Should -Invoke -ModuleName MSIX Invoke-MsixProcess -Times 1 -ParameterFilter {
             ($ArgumentList -contains '/sha1') -and (-not ($ArgumentList -contains '/p'))
         }
     }
 
-    It 'removes the temporary store certificate after signing' {
-        $work = Join-Path -Path $TestDrive -ChildPath 'cleanup'
-        New-Item -ItemType Directory -Path $work -Force | Out-Null
-        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=SignerSignExCleanup' `
-                    -CertStoreLocation Cert:\CurrentUser\My
-        $thumb = $cert.Thumbprint
-        $pfx = Join-Path $work 'c.pfx'
-        $pw  = [System.Security.SecureString]::new(); 'p'.ToCharArray() | ForEach-Object { $pw.AppendChar($_) }; $pw.MakeReadOnly()
-        Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
-        Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+    # Integration too: that is the only tag that CI also runs on Windows PowerShell 5.1.
+    Context 'what stays in the profile of the user' -Tag 'Integration' {
 
-        Mock -ModuleName MSIX Get-MsixToolsRoot { $work }
-        Mock -ModuleName MSIX Invoke-MsixProcess { [pscustomobject]@{ ExitCode = 0; StdOut = 'ok'; StdErr = '' } }
-        $pkg = Join-Path $work 'p.msix'
-        Set-Content -LiteralPath $pkg -Value 'stub' -Encoding ascii
-        try {
-            Invoke-MsixSigning -PackagePath $pkg -Signer SignerSignEx -Pfx $pfx -PfxPassword $pw
-            # We imported it (it was not present before) so it must be gone now.
-            @(Get-ChildItem "Cert:\CurrentUser\My\$thumb" -ErrorAction SilentlyContinue).Count | Should -Be 0
-        } finally {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -Force -ErrorAction SilentlyContinue
+        BeforeAll {
+            function Initialize-SignerCase {
+                # A certificate in the store and in a .pfx file, and the arguments to sign with that file.
+                param([string]$Name, [hashtable]$Certificate = @{})
+                $work = Join-Path -Path $TestDrive -ChildPath $Name
+                New-Item -ItemType Directory -Path $work -Force | Out-Null
+                $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=SignerSignExCleanup' `
+                            -CertStoreLocation Cert:\CurrentUser\My @Certificate
+                $pw = [System.Security.SecureString]::new(); 'p'.ToCharArray() | ForEach-Object { $pw.AppendChar($_) }; $pw.MakeReadOnly()
+                $sign = @{ PackagePath = Join-Path $work 'p.msix'; Signer = 'SignerSignEx'; Pfx = Join-Path $work 'c.pfx'; PfxPassword = $pw }
+                Export-PfxCertificate -Cert $cert -FilePath $sign.Pfx -Password $pw | Out-Null
+                Set-Content -LiteralPath $sign.PackagePath -Value 'stub' -Encoding ascii
+                [pscustomobject]@{ Thumbprint = $cert.Thumbprint; Folder = $work; Sign = $sign }
+            }
+        }
+        BeforeEach {
+            Mock -ModuleName MSIX Get-MsixToolsRoot { $TestDrive }
+            Mock -ModuleName MSIX Invoke-MsixProcess {
+                # What signtool uses at this moment: the certificate in the store, and the file with its private key.
+                $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$($script:Case.Thumbprint)"
+                $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+                if (-not $key) { $key = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert) }
+                $script:KeyFile = (Get-ChildItem -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Crypto') -Recurse -Force -Filter $key.Key.UniqueName).FullName
+                [pscustomobject]@{ ExitCode = 0; StdOut = 'ok'; StdErr = '' }
+            }
+            $script:KeyFile = $null
+        }
+        AfterEach { Remove-MsixTestCertificate $script:Case.Thumbprint }
+
+        It 'removes the temporary certificate and its private key after signing: <Kind>' -ForEach @(
+            @{ Kind = 'CNG'; Certificate = @{} }
+            @{ Kind = 'CAPI'; Certificate = @{ Provider = 'Microsoft Enhanced RSA and AES Cryptographic Provider' } }
+            @{ Kind = 'ECDSA'; Certificate = @{ KeyAlgorithm = 'ECDSA_nistP256'; CurveExport = 'CurveName' } }
+        ) {
+            $script:Case = Initialize-SignerCase -Name $Kind -Certificate $Certificate
+            Remove-MsixTestCertificate $script:Case.Thumbprint
+            $sign = $script:Case.Sign
+            Invoke-MsixSigning @sign
+            "Cert:\CurrentUser\My\$($script:Case.Thumbprint)" | Should -Not -Exist
+            $script:KeyFile | Should -Not -BeNullOrEmpty -Because 'signtool needs the private key'
+            $script:KeyFile | Should -Not -Exist
+        }
+
+        It 'leaves a certificate alone that was already in the store' {
+            $script:Case = Initialize-SignerCase -Name 'own'
+            $sign = $script:Case.Sign
+            Invoke-MsixSigning @sign
+            $script:KeyFile | Should -Exist
+            $own = Get-Item -LiteralPath "Cert:\CurrentUser\My\$($script:Case.Thumbprint)"
+            $file = Join-Path $script:Case.Folder 'signed.ps1'
+            Set-Content -LiteralPath $file -Value 'Write-Output "probe"' -Encoding ascii
+            (Set-AuthenticodeSignature -LiteralPath $file -Certificate $own).SignerCertificate.Thumbprint |
+                Should -Be $own.Thumbprint -Because 'its private key is still there'
         }
     }
 }

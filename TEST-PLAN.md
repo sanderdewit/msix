@@ -399,7 +399,8 @@ Verifies the end-to-end self-sign + sandbox bootstrap.
 ```powershell
 Start-MsixSandbox -DropFolder 'C:\lab' -PackageName 'App.msix' -AutoSign
 
-Get-ChildItem Cert:\CurrentUser\My | Where-Object FriendlyName -eq 'MSIX Debug Self-Signed'
+$thumbprint = (Get-AuthenticodeSignature -LiteralPath 'C:\lab\App.msix').SignerCertificate.Thumbprint
+Get-ChildItem Cert:\CurrentUser\My, Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $thumbprint
 ```
 
 ### Expected
@@ -407,7 +408,7 @@ Get-ChildItem Cert:\CurrentUser\My | Where-Object FriendlyName -eq 'MSIX Debug S
 - A self-signed certificate is made for the package's own publisher, and the
   package is signed with it.
 - The last command shows nothing: neither the certificate nor its private key
-  stays in the store of this PC, and nothing here trusts it.
+  stays in a store of this PC, and nothing here trusts it.
 - A Windows Sandbox session opens, trusts the certificate and installs the
   package, with DebugView running.
 

@@ -293,8 +293,7 @@ Describe 'Manifest feature mutators (real packages, 0.71.4)' -Tag 'Integration' 
             try {
                 Export-Certificate -Cert $signer -FilePath $cer | Out-Null
             } finally {
-                Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $signer.Thumbprint |
-                    Remove-Item -Force -ErrorAction SilentlyContinue
+                Remove-MsixTestCertificate $signer.Thumbprint
             }
             Add-MsixPackageCertificate -PackagePath $fx.PackagePath -CertificatePath $cer `
                 -StoreName TrustedPeople -OutputPath $out -SkipSigning

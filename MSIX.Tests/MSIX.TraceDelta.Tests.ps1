@@ -142,9 +142,10 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
 
     Context 'Raw-row counts surface uncategorised regressions (issue #35)' {
         # ConvertFrom-MsixTraceToFinding only categorises paths under
-        # System32 / WindowsApps / HKLM, or LoadLibrary failures.  A failure
-        # on any other path (e.g. C:\ProgramData\Vendor) used to silently
-        # disappear from the summary. The Row counts must report it.
+        # System32 / WindowsApps, LoadLibrary failures, and denied writes in
+        # Program Files / ProgramData / HKLM.  A failure on any other path
+        # (e.g. C:\Data\Vendor) used to silently disappear from the summary.
+        # The Row counts must report it.
         It 'Summary exposes ResolvedRowCount, PersistedRowCount, IntroducedRowCount' {
             $base = NewLog @()
             $cand = NewLog @()
@@ -155,16 +156,61 @@ Describe 'Compare-MsixTrace' -Tag 'TraceDelta' {
         }
 
         It 'IntroducedRowCount > IntroducedCount when candidate has a new uncategorised failure' {
-            # C:\ProgramData\... does not match WindowsApps / System32 / HKLM
-            # so ConvertFrom-MsixTraceToFinding drops it, but the diff
+            # C:\Data\... matches none of those, so
+            # ConvertFrom-MsixTraceToFinding drops it, but the diff
             # bookkeeping must still count the raw row.
-            $uncatRow = FsRow 'C:\ProgramData\Vendor\App\state.bin'
+            $uncatRow = FsRow 'C:\Data\Vendor\App\state.bin'
             $base = NewLog @()
             $cand = NewLog @($uncatRow)
 
             $diff = Compare-MsixTrace -Baseline $base -Candidate $cand
             $diff.Summary.IntroducedRowCount | Should -BeGreaterThan 0
             $diff.Summary.IntroducedCount    | Should -Be 0
+        }
+
+        It 'a Process Monitor capture: only the denied write is a finding' {
+            # Files that the app looks for come and go between two captures. As a
+            # finding, each would be a regression that keeps Invoke-MsixAutoFixLoop going.
+            Mock -ModuleName MSIX Get-MsixProcMonFailure {
+                if ($PmlPath -notlike '*after*') { return }
+                $write = 'Desired Access: Generic Write, Read Attributes, Disposition: OverwriteIf, Options: Synchronous IO Non-Alert, Non-Directory File'
+                $look  = 'Desired Access: Generic Read, Disposition: Open, Options: Synchronous IO Non-Alert, Non-Directory File'
+                foreach ($row in @('CreateFile', 'C:\ProgramData\App\log.txt', 'ACCESS DENIED', $write), @('CreateFile', 'C:\ProgramData\App\key.dat', 'ACCESS DENIED', $look),
+                                 @('CreateFile', 'C:\Program Files\Java\bin\java.exe', 'PATH NOT FOUND', $look), @('CreateFile', 'C:\ProgramData\Other\x.ini', 'PATH NOT FOUND', $write),
+                                 @('QueryOpen', 'C:\Program Files\Java', 'PATH NOT FOUND', '')) {
+                    [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = $row[0]; Path = $row[1]; Result = $row[2]; Detail = $row[3] }
+                }
+            }
+            $before, $after = 'before', 'after' | ForEach-Object {
+                $file = Join-Path -Path $TestDrive -ChildPath "$_.pml"
+                Set-Content -LiteralPath $file -Value ''
+                $file
+            }
+            $all = Compare-MsixTrace -Baseline $before -Candidate $after 6>&1
+            $diff, $said = $all.Where({ $_ -isnot [Management.Automation.InformationRecord] }, 'Split')
+            $diff.Introduced.Symptom         | Should -Be "CreateFile on 'C:\ProgramData\App\log.txt' returned ACCESS DENIED"
+            $diff.Summary.IntroducedRowCount | Should -Be 5
+            $said -join "`n"                 | Should -Match 'belong to the app: C:\\ProgramData\\Other\.' -Because 'a write that may have failed must not disappear in silence'
+        }
+
+        It 'a denied read of a file does not hide a denied write of it' {
+            Mock -ModuleName MSIX Get-MsixProcMonFailure {
+                $write = 'Desired Access: Generic Write, Read Attributes, Disposition: OverwriteIf, Options: Synchronous IO Non-Alert, Non-Directory File'
+                $look  = 'Desired Access: Generic Read, Disposition: Open, Options: Synchronous IO Non-Alert, Non-Directory File'
+                $rows  = if ($PmlPath -like '*after*') { @('new.log', $look), @('new.log', $write), @('old.log', $look) } else { @('new.log', $look), @('old.log', $look), @('old.log', $write) }
+                foreach ($row in $rows) {
+                    [pscustomobject]@{ 'Process Name' = 'app.exe'; Operation = 'CreateFile'; Path = "C:\ProgramData\App\$($row[0])"; Result = 'ACCESS DENIED'; Detail = $row[1] }
+                }
+            }
+            $before, $after = 'before', 'after' | ForEach-Object {
+                $file = Join-Path -Path $TestDrive -ChildPath "$_.pml"
+                Set-Content -LiteralPath $file -Value ''
+                $file
+            }
+            $diff = Compare-MsixTrace -Baseline $before -Candidate $after 6>$null
+            $diff.Introduced.Symptom | Should -Be "CreateFile on 'C:\ProgramData\App\new.log' returned ACCESS DENIED"
+            $diff.Resolved.Symptom   | Should -Be "CreateFile on 'C:\ProgramData\App\old.log' returned ACCESS DENIED"
+            $diff.Persisted          | Should -BeNullOrEmpty
         }
 
         It 'Row counts and finding counts agree when every row maps to a category' {

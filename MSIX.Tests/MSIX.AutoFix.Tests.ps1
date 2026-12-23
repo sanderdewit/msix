@@ -224,6 +224,18 @@ Describe 'AutoFix lets the app write in its own folder' -Tag 'Integration' {
         @{ Name = 'a denied write in a trace: the manifest setting'
            Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED'
            Stages = 'InstalledLocationVirtualization' }
+        @{ Name = 'a denied write in C:\ProgramData\App: PSF for that folder'
+           Trace = 'CreateFileW: C:\ProgramData\App\log.txt -> ACCESS_DENIED'
+           Stages = 'InjectPsf'; Psf = 'FileRedirectionFixup.dll VFS/Common AppData/App/' }
+        @{ Name = 'C:\Program Files\App, which is only in the package: PSF for that folder'
+           Trace = 'CreateFileW: C:\Program Files\App\log.txt -> PATH_NOT_FOUND'
+           Stages = 'InjectPsf'; Psf = 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/' }
+        @{ Name = 'its own folder and those two: the setting for the first, PSF for the others'
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\App\Data\log.txt -> ACCESS_DENIED', 'CreateFileW: C:\ProgramData\App\log.txt -> ACCESS_DENIED', 'CreateFileW: C:\Program Files\App\log.txt -> PATH_NOT_FOUND'
+           Stages = 'InstalledLocationVirtualization', 'InjectPsf'; Psf = 'FileRedirectionFixup.dll VFS/Common AppData/App/', 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/' }
+        @{ Name = 'its own folder and the same folder outside the package: both'
+           Trace = 'CreateFileW: C:\Program Files\WindowsApps\App_1.0.0.0_x64__abcdefghjkmnp\VFS\ProgramFilesX64\App\log.txt -> ACCESS_DENIED', 'CreateFileW: C:\Program Files\App\log.txt -> PATH_NOT_FOUND'
+           Stages = 'InstalledLocationVirtualization', 'InjectPsf'; Psf = 'FileRedirectionFixup.dll VFS/ProgramFilesX64/App/' }
         @{ Name = 'a plugin folder: the manifest setting'
            Files = 'plugins\tool\tool.dll'; Stages = 'InstalledLocationVirtualization' }
         @{ Name = 'a denied write under HKLM: PSF, and no manifest setting'

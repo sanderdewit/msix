@@ -214,15 +214,29 @@ function ConvertFrom-MsixTraceToFinding {
         Maps observed paths/results to the appropriate fixup category:
           - Path under System32/SysWOW64       => WorkingDirectory
           - Path under WindowsApps + write/del => FileRedirectionFixup
+          - C:\Program Files\<app> or
+            C:\ProgramData\<app> + access denied
+            or path not found                  => FileRedirectionFixup for
+                                                  that folder
           - Registry HKLM + access denied      => RegLegacyFixups
           - LoadLibrary failure                => DynamicLibraryFixup (manual)
 
         There is one finding per category and file name, and one per path where
-        access was denied: an app often looks for its log before it creates it.
+        a write failed: an app often looks for its log before it creates it.
         Rows that don't fit any category are dropped.
+
+        An app that looks for another program can also get "path not found". So for
+        C:\Program Files and C:\ProgramData that only counts with -AppName, and the
+        log names the folders that were left out.
 
     .PARAMETER Failures
         Output of Get-MsixTraceFailure. Accepts pipeline input.
+
+    .PARAMETER AppName
+        What shows that C:\Program Files\<app> or C:\ProgramData\<app> is a folder
+        of this app: one of these names starts with the name of that folder, as a
+        whole word. For C:\ProgramData\Contoso, 'Contoso 12' will do, 'ContosoPro'
+        will not. Get-MsixCompatibilityReport finds the names in the package.
 
     .OUTPUTS
         [pscustomobject] one per finding, with Severity, Category, Symptom,
@@ -239,20 +253,28 @@ function ConvertFrom-MsixTraceToFinding {
         Get-MsixTraceFailure -Path .\app.log |
             ConvertFrom-MsixTraceToFinding |
             Where-Object Category -eq 'FileRedirectionFixup'
+
+    .EXAMPLE
+        # Also a file that the app could not create in C:\ProgramData\Contoso,
+        # because that folder is only in the package
+        Get-MsixTraceFailure -Path .\app.log | ConvertFrom-MsixTraceToFinding -AppName 'Contoso'
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory, ValueFromPipeline)]
-        [psobject[]]$Failures
+        [psobject[]]$Failures,
+        [string[]]$AppName
     )
     BEGIN {
-        $seen = @{}
-        $out  = [System.Collections.Generic.List[object]]::new()
+        $seen    = @{}
+        $out     = [System.Collections.Generic.List[object]]::new()
+        $skipped = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     }
     PROCESS {
         foreach ($f in $Failures) {
             if (-not $f) { continue }
 
+            $denied = $f.Result -match 'ACCESS[ _]?DENIED'
             $category, $reason = switch -Regex ($f.Path) {
                 '\\(System32|SysWOW64)\\' {
                     'WorkingDirectory',
@@ -263,8 +285,12 @@ function ConvertFrom-MsixTraceToFinding {
                     'App writes inside Program Files\WindowsApps (read-only).'
                 }
                 '^HK(LM|EY_LOCAL_MACHINE)\\' {
-                    'RegLegacyFixups',
-                    'App requests write/full access to HKLM keys.'
+                    # Not for a key that is not there: apps look for keys all the
+                    # time, and PSF does not add one.
+                    if ($denied) {
+                        'RegLegacyFixups',
+                        'App requests write/full access to HKLM keys.'
+                    }
                 }
                 default { $null, $null }
             }
@@ -272,10 +298,13 @@ function ConvertFrom-MsixTraceToFinding {
                 $category = 'DynamicLibraryFixup'
                 $reason   = 'Library could not be loaded; consider DynamicLibraryFixup.'
             }
+            $write = if (-not $category) {
+                _MsixGetOutsideWrite -Call "$($f.Function) $($f.Detail)" -Path $f.Path -Result $f.Result -AppName $AppName -Skipped $skipped
+            }
+            if ($write) { $category = 'FileRedirectionFixup'; $reason = $write.Advice }
             if (-not $category) { continue }
 
-            $denied = $f.Result -match 'ACCESS[ _]?DENIED'
-            $name   = if ($denied) { $f.Path } else { Split-Path -Path $f.Path -Leaf -ErrorAction SilentlyContinue }
+            $name   = if ($denied -or $write) { $f.Path } else { Split-Path -Path $f.Path -Leaf -ErrorAction SilentlyContinue }
             $key    = "$category|$denied|$name"
             if ($seen.ContainsKey($key)) { continue }
             $seen[$key] = $true
@@ -290,7 +319,10 @@ function ConvertFrom-MsixTraceToFinding {
             })
         }
     }
-    END { $out }
+    END {
+        _MsixWriteSkippedFolder -Folder $skipped
+        $out
+    }
 }
 
 

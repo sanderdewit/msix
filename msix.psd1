@@ -1,5 +1,5 @@
 ﻿@{
-    ModuleVersion     = '0.75.8'
+    ModuleVersion     = '0.75.9'
     GUID              = 'a3f1c2d4-8e5b-4f7a-9c3d-1b2e4f6a8c0d'
     Author            = 'Sander de Wit'
     Description       = 'Enterprise-grade MSIX packaging automation. PSF (TMurgent) injection with the full RegLegacy + MFR fixup palette, context menus, signing, CI/CD pipeline, compatibility investigation (procmon + DebugView trace parsing), sandbox debug helper, App Attach VHDX/CIM generator, Win32 App Isolation, AppData helpers, accelerator import, deployment-script templates, heuristic heuristic auto-fixers (uninstaller / Run-key / VC runtime / capability / splash / alias / version-bump), package compare, and a Pester test suite.'
@@ -259,6 +259,26 @@
             ProjectUri  = 'https://github.com/sanderdewit/msix'
             LicenseUri  = 'https://github.com/sanderdewit/msix/blob/main/LICENSE.md'
             ReleaseNotes = @'
+## v0.75.9 (writes to fixed folders, and three settings that did nothing)
+
+FIXED: a write to C:\Program Files\<app> or C:\ProgramData\<app> that fails gave
+no finding. The report names the folder now, from a trace or a Process Monitor
+capture, and AutoFix adds PSF FileRedirection for it. No manifest setting helps
+there. "Path not found" counts too, in a folder with a name from the package.
+A denied read, or a call of another program on the PC, is no finding there.
+
+FIXED: a key under HKLM that the app only looked for counted as a denied write,
+and AutoFix added PSF for it.
+
+FIXED: New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative wrote a
+rule that PSF does not read. Run Add-MsixPsfV2 -Fixups @() once on a package
+with such a rule. Rules for a folder outside the package also work in a package
+without a VFS folder now, and in a 32-bit program for C:\Program Files.
+
+FIXED: Set-MsixRegistryWriteVirtualization -ExcludedKeys gave a package that
+MakeAppx refuses, or whose list Windows ignores. It raises MaxVersionTested to
+20348 now.
+
 ## v0.75.8 (the setting that lets an app write in its own folder)
 
 FIXED: for an app that may not write in its own folder, the report advised

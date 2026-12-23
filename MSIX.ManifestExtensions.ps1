@@ -444,12 +444,17 @@ function Set-MsixRegistryWriteVirtualization {
         read-only, and other keys need the rights they always need. PSF can
         help there, see New-MsixPsfRegLegacyConfig.
 
-        When -ExcludedKeys is supplied, a <virtualization:RegistryWriteVirtualization>
-        element is also written in <Properties> with the excluded key list.
+        With -ExcludedKeys, a <virtualization:RegistryWriteVirtualization> element
+        with those keys is also written in <Properties>. Windows 11 uses that list
+        instead of the setting above: the app writes in the real HKCU for these
+        keys only, and the rest stays private. Older versions do not know the list
+        and use the setting above, for all of HKCU.
 
         Also adds rescap:Capability Name="unvirtualizedResources" automatically.
 
-        Requires Windows 10 build 19041+.
+        Requires Windows 10 build 19041+. MaxVersionTested is raised to that build,
+        or with -ExcludedKeys to 20348: Windows 11 ignores the list in a package
+        that is only tested on an older version.
 
         NOTE: Goes in <Properties>, NOT in <Extensions>.
 
@@ -457,8 +462,8 @@ function Set-MsixRegistryWriteVirtualization {
         Write 'enabled' instead of the default 'disabled'.
 
     .PARAMETER ExcludedKeys
-        Registry key paths that should be passed through to the host registry
-        instead of being virtualized. Only HKEY_CURRENT_USER\* paths are valid
+        Registry keys, with everything below them, that the app writes in the
+        user's real HKCU. Only HKEY_CURRENT_USER\* paths are valid
         — HKLM exclusions are not supported by the schema and will throw.
         Maximum 512 chars per key path. Duplicates (case-insensitive) are
         collapsed. No defaults — omit to skip the
@@ -521,7 +526,9 @@ function Set-MsixRegistryWriteVirtualization {
 
         Add-MsixManifestNamespace -Manifest $M -Prefix 'desktop6'
         Add-MsixManifestNamespace -Manifest $M -Prefix 'rescap'
-        Set-MsixManifestMaxVersionTested -Manifest $M -MinBuild 19041
+        # Windows only reads the list of keys in a package that is tested on 20348.
+        $build = if ($validatedKeys.Count -gt 0) { 20348 } else { 19041 }
+        Set-MsixManifestMaxVersionTested -Manifest $M -MinBuild $build
 
         $props = $M.Package.Properties
         $d6    = Get-MsixManifestNamespaceUri -Prefix 'desktop6'
@@ -550,7 +557,8 @@ function Set-MsixRegistryWriteVirtualization {
             $keys     = $M.CreateElement('virtualization:ExcludedKeys', $virtUri)
             foreach ($k in $validatedKeys) {
                 $entry = $M.CreateElement('virtualization:ExcludedKey', $virtUri)
-                $entry.SetAttribute('Key', $k)
+                # The key is the text of the element; the schema has no attributes here.
+                $entry.InnerText = $k
                 $null = $keys.AppendChild($entry)
             }
             $null = $virtNode.AppendChild($keys)

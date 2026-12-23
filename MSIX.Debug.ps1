@@ -164,10 +164,9 @@ function Get-MsixDebugRecommendation {
                     $lines.Add("Set-MsixInstalledLocationVirtualization -PackagePath '$PackagePath' -Pfx '$Pfx' $passArg")
                     $lines.Add('# For Windows 10 before 2004 (build 19041), PSF instead:')
                     $mark = '# '
-                } elseif ($f.Recommendation -match "-Base '([^']+)'") {
-                    $base = $matches[1]
                 } else {
-                    $base = 'VFS/ProgramFilesX64/<App>/'
+                    $base = _MsixGetNamedBase -Recommendation $f.Recommendation
+                    if (-not $base) { $base = 'VFS/ProgramFilesX64/<App>/' }
                 }
                 $lines.Add("${mark}Add-MsixPsfV2 -PackagePath '$PackagePath' ``")
                 $lines.Add("$mark    -Fixups @( New-MsixPsfFileRedirectionConfig -Base '$(_MsixEscapeSingleQuote $base)' -Patterns '.*' ) ``")

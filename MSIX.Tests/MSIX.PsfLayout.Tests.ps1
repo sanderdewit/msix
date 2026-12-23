@@ -79,6 +79,18 @@ Describe 'Add-MsixPsfV2 bitness' -Tag 'Integration' {
         @($r.Files | Where-Object { $_ -match 'Psf|Fixup' }).Count | Should -Be 4
     }
 
+    It 'lets a rule for C:\Program Files work in a program of either kind: <Machine>' -ForEach @(
+        # In a 32-bit program PSF takes that folder for one on the drive (measured).
+        @{ Machine = 'x64'; Extra = @() }
+        @{ Machine = 'x86'; Extra = 'VFS/AppVPackageDrive/Program Files/App/ .*\.log', 'VFS/AppVPackageDrive/Program Files/Common Files/App .*\.ini' }
+    ) {
+        $p = New-TestPackage -Name "folder-$Machine" -App @{ Id = 'A'; Exe = 'App\a.exe'; Bytes = (New-TestExe -Machine $Machine) }
+        $rules = (& $script:Redirect 'VFS/ProgramFilesX64/App/' '.*\.log'), (& $script:Redirect 'VFS/ProgramFilesCommonX64/App' '.*\.ini'), (& $script:Redirect 'App/' '.*\.txt')
+        foreach ($run in 1, 2) { Add-TestPsf -Path $p -Fixups $rules }
+        @((Read-TestPackage -Path $p).Config.processes[0].fixups[0].config.redirectedPaths.packageRelative | ForEach-Object { "$($_.base) $($_.patterns)" }) |
+            Should -Be (@('VFS/ProgramFilesX64/App/ .*\.log', 'VFS/ProgramFilesCommonX64/App .*\.ini', 'App/ .*\.txt') + $Extra)
+    }
+
     It 'falls back to the package architecture for an exe it cannot read' {
         $p = New-TestPackage -Name 'bits-stub' -App @{ Id = 'A'; Exe = 'App\app.exe'; Bytes = [byte[]](0x4D, 0x5A) }
         Add-TestPsf -Path $p -Fixups (& $script:Redirect)
@@ -121,6 +133,21 @@ Describe 'Add-MsixPsfV2 config.json that PSF can use' -Tag 'Integration' {
             @{ Path = 'App\config.json'; Content = '{"applications":[{"id":"A","executable":"App/a.exe"}],"processes":[{"executable":"a","fixups":[{"dll":"FileRedirectionFixup.dll"}]}]}' })
         Add-TestPsf -Path $p -Fixups (& $script:Redirect)
         @((Read-TestPackage -Path $p).Files | Where-Object { $_ -match 'FileRedirection' }) | Should -Be 'App\FileRedirectionFixup64.dll'
+    }
+
+    It 'gives a package a VFS folder when a rule needs it, and takes it away again: <Name>' -ForEach @(
+        # Without that folder PSF redirects nothing outside the package (measured).
+        @{ Name = 'none';     Files = @();                                                          Base = 'VFS/Common AppData/App/'; Expected = 'VFS\psf.txt' }
+        @{ Name = 'has one';  Files = @(@{ Path = 'VFS\Common AppData\App\x.ini'; Content = 'x' }); Base = 'VFS/Common AppData/App/'; Expected = 'VFS\Common AppData\App\x.ini' }
+        @{ Name = 'own';      Files = @();                                                          Base = 'App/';                    Expected = $null }
+    ) {
+        $p = New-TestPackage -Name "vfs-$Name" -App @{ Id = 'A'; Exe = 'App\a.exe' } -File $Files
+        $before = (Read-TestPackage -Path $p).Files
+        Add-TestPsf -Path $p -Fixups (& $script:Redirect $Base)
+        Add-TestPsf -Path $p -Fixups (& $script:Redirect $Base '.*\.ini')
+        @((Read-TestPackage -Path $p).Files | Where-Object { $_ -like 'VFS\*' }) | Should -Be $Expected
+        Remove-MsixPsf -PackagePath $p -SkipSigning
+        (Read-TestPackage -Path $p).Files | Should -Be $before
     }
 
     It 'keeps away from a config.json of the app' {

@@ -12,6 +12,10 @@ $script:PsfFixupRegistry = [ordered]@{
     KernelTraceControl   = @{ HasBitSuffix = $false }
 }
 
+# PSF redirects a folder outside the package, such as C:\ProgramData\App, only
+# when the package has a VFS folder. This file gives it one.
+$script:PsfVfsFile = 'VFS\psf.txt'
+
 #region --- Config builders -------------------------------------------------
 
 function New-MsixPsfFileRedirectionConfig {
@@ -34,8 +38,16 @@ function New-MsixPsfFileRedirectionConfig {
         One or more regex strings matched against filenames in -Base.
 
     .PARAMETER PathType
-        How -Base is anchored: packageRelative (default), packageDriveRelative,
-        or knownFolderRelative.
+        What -Base starts from:
+          packageRelative (default)  the package. A folder outside the package has
+                                     a name under VFS: 'VFS/Common AppData/App' is
+                                     C:\ProgramData\App.
+          knownFolderRelative        a known folder: 'Documents/App', or Desktop,
+                                     ProgramData, LocalAppData, RoamingAppData.
+                                     config.json gets its name under VFS.
+          packageDriveRelative       the drive of the package. PSF v2026.07.01 does
+                                     nothing with such a rule. For C:\App use
+                                     packageRelative and 'VFS/AppVPackageDrive/App'.
 
     .OUTPUTS
         [hashtable] suitable for Add-MsixPsfV2 -Fixups.
@@ -45,6 +57,10 @@ function New-MsixPsfFileRedirectionConfig {
         $fixup = New-MsixPsfFileRedirectionConfig -Base 'VFS/ProgramFilesX64/App/logs' -Patterns '.*\.log','.*\.tmp'
         Add-MsixPsfV2 -PackagePath app.msix -Fixups @($fixup) `
             -Pfx cert.pfx -PfxPassword $pw
+
+    .EXAMPLE
+        # What the app saves in Documents\App goes to the private folder of the package
+        New-MsixPsfFileRedirectionConfig -PathType knownFolderRelative -Base 'Documents/App' -Patterns '.*'
     #>
     [OutputType([hashtable])]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '')]
@@ -63,6 +79,9 @@ function New-MsixPsfFileRedirectionConfig {
         # anywhere, also in Documents, lands in the private folder of the package.
         $Base     = ''
         $Patterns = @($Patterns | ForEach-Object { "(?!VFS\\)(?:$_)" })
+    }
+    if ($PathType -eq 'knownFolderRelative' -and -not (_MsixConvertToPsfKnownFolder -Base $Base)) {
+        throw "-Base '$Base' does not start with a known folder. Use Documents, Desktop, ProgramData, LocalAppData, RoamingAppData, or another name that PSF has for a folder under VFS, such as 'Common Desktop'. An example: 'ProgramData/Contoso'."
     }
     return @{
         dll    = 'FileRedirectionFixup.dll'
@@ -576,13 +595,54 @@ function _MsixConvertToPsfMarkerKey {
     return "\\*$key"
 }
 
+function _MsixConvertToPsfKnownFolder {
+    # 'Documents/App' as PSF names it, 'VFS/Personal/App', or nothing for a folder
+    # that PSF does not know.
+    [OutputType([string])]
+    param([AllowNull()] [string]$Base)
+    $name, $rest = $Base.Replace('\', '/').Trim('/') -split '/', 2
+    $folder = switch ($name) {
+        'Documents'                                 { 'Personal' }
+        { $_ -in 'Desktop', 'ThisPCDesktopFolder' } { 'ThisPCDesktopFolder' }
+        'AppVPackageDrive'                          { 'AppVPackageDrive' }
+        'UserProgramFiles'                          { }     # a folder in packages, but PSF has no such name
+        default                                     { _MsixResolveVfsFolderToken -Token $name }
+    }
+    if ($folder) { return (@('VFS', $folder, $rest) | Where-Object { $_ }) -join '/' }
+}
+
+function _MsixAddPsf32BitRule {
+    # In a 64-bit program, PSF calls C:\Program Files\App 'VFS\ProgramFilesX64\App'.
+    # In a 32-bit one it takes it for a folder on the drive, so there a rule for
+    # that folder needs a second one with the other name.
+    param([Parameter(Mandatory)] [System.Collections.IDictionary]$Config)
+    foreach ($fixup in @($Config['processes'] | ForEach-Object { $_['fixups'] } | Where-Object { $_ })) {
+        if ((_MsixGetPsfFixupBaseName -Dll $fixup['dll']) -ne 'FileRedirectionFixup' -or -not $fixup['config']) { continue }
+        $paths = $fixup['config']['redirectedPaths']
+        if (-not $paths -or -not $paths['packageRelative']) { continue }
+        $extra = @(foreach ($rule in $paths['packageRelative']) {
+            if ($rule['base'] -notmatch '^/?VFS[/\\]ProgramFiles(Common)?X64(?=[/\\]|$)') { continue }
+            $copy = [ordered]@{}
+            foreach ($key in $rule.Keys) { $copy[$key] = $rule[$key] }
+            $folder = if ($matches[1]) { 'Program Files/Common Files' } else { 'Program Files' }
+            $copy['base'] = "VFS/AppVPackageDrive/$folder$($rule['base'].Substring($matches[0].Length))"
+            $copy
+        })
+        $paths['packageRelative'] = _MsixMergePsfNode -Old @($paths['packageRelative']) -New $extra -Where 'FileRedirectionFixup'
+    }
+}
+
 function _MsixConvertToPsfFixup {
     <#
     A fixup (from _MsixConvertToNode) with its settings in the form PSF reads.
 
-    The New-MsixPsf*Config helpers have a simpler form for three of them.
-    Versions before 0.75.7 wrote that form to config.json, where PSF ignores
-    it or does not load the fixup:
+    The New-MsixPsf*Config helpers have a simpler form for some of them. Versions
+    before 0.75.7 (FileRedirectionFixup: 0.75.9) wrote that form to config.json,
+    where PSF ignores it or does not load the fixup:
+      FileRedirectionFixup knownFolderRelative; PSF wants the name of the folder
+                           under VFS. It also has a form knownFolders, but no path
+                           matches such a rule in v2026.07.01 (measured): PSF
+                           compares every path as one under VFS
       EnvVarFixup          a table of variables; PSF wants a list
       RegLegacyFixups      one type for all rules, and key paths; PSF wants a
                            list with the type in each rule, and expressions
@@ -595,6 +655,18 @@ function _MsixConvertToPsfFixup {
     $config = $Fixup['config']
     if ($config -isnot [System.Collections.IDictionary]) { return $Fixup }
     $base = _MsixGetPsfFixupBaseName -Dll $Fixup['dll']
+
+    $paths = if ($base -eq 'FileRedirectionFixup') { $config['redirectedPaths'] }
+    if ($paths -is [System.Collections.IDictionary] -and $paths['knownFolderRelative']) {
+        $rules = @($paths['knownFolderRelative'])
+        foreach ($rule in $rules) {
+            $folder = _MsixConvertToPsfKnownFolder -Base $rule['base']
+            if ($folder) { $rule['base'] = $folder }
+            else { Write-MsixLog -Level Warning -Message "PSF does not know the folder '$($rule['base'])'; the rule does nothing." }
+        }
+        $paths['packageRelative'] = @(@($paths['packageRelative']) + $rules | Where-Object { $_ })
+        $paths.Remove('knownFolderRelative')
+    }
 
     if ($base -eq 'EnvVarFixup' -and $config['envVars'] -is [System.Collections.IDictionary]) {
         # The name is an expression too. PSF skips a variable without useregistry.
@@ -1021,6 +1093,7 @@ function Add-MsixPsfV2 {
         # --- config.json ---
         $config = _MsixBuildPsfConfig -Config $layout.Config -App $layout.Apps -Fixups $Fixups `
                       -WorkingDirectory $WorkingDirectory -AppOptions $AppOptions
+        if ($programBits -contains 32) { _MsixAddPsf32BitRule -Config $config }
         $hasScript = $false
         foreach ($app in $layout.Apps) {
             $entry = $config['applications'] | Where-Object { $_['id'] -eq $app.Id } | Select-Object -First 1
@@ -1084,6 +1157,11 @@ function Add-MsixPsfV2 {
         foreach ($extra in $extraSources) {
             Copy-Item -LiteralPath $extra -Destination ([IO.Path]::Combine($workspace, $programFolder)) -Force -Confirm:$false
             Write-MsixLog -Level Debug -Message "Extra file copied: $extra"
+        }
+
+        if ($configJson -match '"base":\s*"/?VFS[/\\]' -and -not (Test-Path -LiteralPath (Join-Path -Path $workspace -ChildPath 'VFS'))) {
+            $null = New-Item -Path (Join-Path -Path $workspace -ChildPath 'VFS') -ItemType Directory -Confirm:$false
+            _MsixWriteUtf8 -Path (Join-Path -Path $workspace -ChildPath $script:PsfVfsFile) -Text 'The Package Support Framework needs this folder.'
         }
 
         # No BOM: the PSF runtime parses this at every app launch, and
@@ -1775,6 +1853,7 @@ function Remove-MsixPsf {
             foreach ($item in $psfConfigs) {
                 $toRemove.Add([pscustomobject]@{ Rel = $item.Path.Substring($workspace.Length + 1); Label = 'Removed PSF file' })
             }
+            $toRemove.Add([pscustomobject]@{ Rel = $script:PsfVfsFile; Label = 'Removed PSF file' })
 
             $strip = _MsixRemoveWorkspaceFile -Workspace $workspace -RelativePath @($toRemove | ForEach-Object { $_.Rel })
             $gone = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)

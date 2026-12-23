@@ -1348,6 +1348,9 @@ function Add-MsixPackageCertificate {
         removes it on uninstall - the clean way to ship a self-signed or
         internal-CA chain the app needs.
 
+        Not for an app that is isolated with an isolatedWin32-* capability:
+        Windows does not install such a package.
+
     .PARAMETER PackagePath
         The .msix file to modify.
 
@@ -1466,6 +1469,10 @@ function Add-MsixPackageCertificate {
                 $declared += $content
             }
             if (-not $declared) { return $null }
+            $conflict = @(_MsixGetCertificateConflict -Manifest $manifest)
+            if ($conflict) {
+                throw "The app is isolated with $($conflict -join ', '), and Windows does not install a package that has that capability and a certificate (0x80073CF6). Run Remove-MsixAppIsolation, add the certificate, and isolate the app again with -Capabilities @(). Windows then does not ask the user for files."
+            }
             Save-MsixManifest -Manifest $manifest -Path $manifestPath
             @{ Certificate = $declared; StoreName = $StoreName }
         }

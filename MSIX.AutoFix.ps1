@@ -472,10 +472,15 @@ function Invoke-MsixAutoFixFromAnalysis {
         files there, but a DLL that it saves there does not load.
 
     .PARAMETER AddAppIsolation
-        Opt into adding AppContainer / Win32 App Isolation after compatible
-        fixes. If the report shows PSF, Remove-MsixPsf is planned first.
-        If the report shows windows.comServer, pass -RemoveComServerForIsolation
-        to allow the lossy COM/context-menu removal required by isolation.
+        Opt into adding AppContainer / Win32 App Isolation after the other fixes,
+        with the same result as Add-MsixAppIsolation. An app that uses the
+        network, says the report, also gets internetClient. PSF works in an
+        isolated app too, except for its file redirection: that fix is skipped.
+        A COM server or an Explorer menu needs -IsolationMode AppSilo. In
+        AppContainer mode AutoFix adds none, and does not isolate an app that
+        has one, unless -RemoveComServerForIsolation takes it out. Read the log:
+        it says when the app was not isolated, and why. A service would run
+        outside the isolation, so AutoFix does not add it.
 
     .PARAMETER DryRun
         Print the plan and return without mutating. The returned Plan has a
@@ -592,6 +597,14 @@ function Invoke-MsixAutoFixFromAnalysis {
         if ($f -and $f.Category) { $byCat[$f.Category] = $true }
     }
 
+    # Why a stage cannot give the app a COM server or an Explorer menu; nothing
+    # when it can. An app in a silo can have them, one in a plain AppContainer not.
+    $noAppCom = if ($AddAppIsolation -and $RemoveComServerForIsolation) {
+        '-RemoveComServerForIsolation takes out what this stage adds.'
+    } elseif ($AddAppIsolation -and $IsolationMode -eq 'AppContainer') {
+        'app isolation was requested, and Windows does not let an app in a plain AppContainer have a COM server or an Explorer menu. Use -IsolationMode AppSilo to get it.'
+    }
+
     # PSF and Chromium-based apps (Chrome, Edge, Opera, Electron, CEF) do not
     # mix: their sandboxed child processes refuse the injected PSF runtime (a
     # captured Chrome took 50.5 s to show its window with PSF, 9.3 s without).
@@ -619,15 +632,6 @@ function Invoke-MsixAutoFixFromAnalysis {
             Stage  = 'RemoveUpdaters'
             Reason = 'Findings include auto-updater binaries or scheduled-task XMLs'
             Steps  = @(@{ Cmdlet = 'Remove-MsixUpdaterArtifact'; Args = @{} })
-        })
-    }
-
-    # Stage 1c - strip PSF when the operator explicitly opts into isolation.
-    if ($AddAppIsolation -and ($byCat.ContainsKey('IsolationBlockedByPsf') -or $byCat.ContainsKey('PSF'))) {
-        $plan.Add([pscustomobject]@{
-            Stage  = 'RemovePsfForIsolation'
-            Reason = 'App isolation was requested and PSF launchers cannot run in an AppContainer'
-            Steps  = @(@{ Cmdlet = 'Remove-MsixPsf'; Args = @{} })
         })
     }
 
@@ -661,10 +665,9 @@ function Invoke-MsixAutoFixFromAnalysis {
     }
 
     # Stage 2a - packaged Windows services (desktop6 windows.service).
-    # Incompatible with -AddAppIsolation: packaged services run full-trust and
-    # need runFullTrust semantics, which the isolation stage removes.
+    # Not with -AddAppIsolation: a service runs outside the isolation.
     if ($byCat.ContainsKey('ManifestFix:PackagedService') -and $AddAppIsolation) {
-        Write-MsixLog -Level Warning -Message 'Skipping AddPackagedServices: app isolation was requested, and packaged services (full-trust, runFullTrust) cannot coexist with the partial-trust isolation entry point. Fix the services in a separate non-isolated pass, or drop -AddAppIsolation.'
+        Write-MsixLog -Level Warning -Message 'Skipping AddPackagedServices: app isolation was requested, and a service runs at full trust, outside the isolation. The package would also keep runFullTrust, with which Windows lets the isolated app use the internet. If the app needs the service, run Add-MsixService first.'
     }
     elseif ($byCat.ContainsKey('ManifestFix:PackagedService')) {
         $allServiceEntries = @($Report.Findings |
@@ -790,7 +793,7 @@ function Invoke-MsixAutoFixFromAnalysis {
     # PSF FileRedirection per folder instead of stage 2.
     if ($pluginDirs.Count -and $pluginsByPsf) {
         if ($AddAppIsolation) {
-            Write-MsixLog -Level Info -Message 'Skipping PluginDirectory autofix because app isolation was requested; PSF FileRedirection is incompatible with AppContainer isolation.'
+            Write-MsixLog -Level Info -Message 'Skipping PluginDirectory: app isolation was requested, and the file redirection of PSF does not load in an AppContainer. The manifest setting works there: leave out -LegacyPluginFix and -PreferManifestOverPsf $false.'
         } elseif ($chromiumPsfTarget) {
             Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'PluginDirectory' -Target $chromiumPsfTarget)
         } else {
@@ -901,7 +904,10 @@ function Invoke-MsixAutoFixFromAnalysis {
                 else { Write-MsixLog -Level Warning -Message "Nested package '$($candidate.Path)' has no shell extension to merge; deploy it separately." }
             }
         })
-        if ($nestedPaths) {
+        if ($nestedPaths -and $noAppCom) {
+            Write-MsixLog -Level Warning -Message "Skipping ImportSparseShellExtension: $noAppCom"
+        }
+        elseif ($nestedPaths) {
             $plan.Add([pscustomobject]@{
                 Stage  = 'ImportSparseShellExtension'
                 Reason = "Merge nested package(s) '$($nestedPaths -join "', '")' into outer manifest"
@@ -913,7 +919,7 @@ function Invoke-MsixAutoFixFromAnalysis {
     }
 
     # Stage 2g — COM shellex context menu via desktop4 + desktop5 (field-verified pattern)
-    if ($byCat.ContainsKey('ShellExt') -and -not $AddAppIsolation) {
+    if ($byCat.ContainsKey('ShellExt') -and -not $noAppCom) {
         $shellExtFinding = @($Report.Findings | Where-Object Category -eq 'ShellExt') | Select-Object -First 1
         $autoFixable     = @($shellExtFinding.ShellEntries | Where-Object { $_.Clsid -and $_.VfsDllPath })
         # A handler whose DLL Registry.dat names but the package does not carry
@@ -960,12 +966,12 @@ function Invoke-MsixAutoFixFromAnalysis {
             Write-MsixLog -Level Info -Message "ShellExt: CLSID/VFS DLL path could not be resolved (the bundled DLL may not be Authenticode-stamped with the CLSID, or the package omits the COM class registration). Call Add-MsixLegacyContextMenu manually with the CLSID and -ShellExtDll path."
         }
     }
-    elseif ($byCat.ContainsKey('ShellExt') -and $AddAppIsolation) {
-        Write-MsixLog -Level Info -Message 'Skipping ShellExt autofix because app isolation was requested; windows.comServer shell extensions are incompatible with the partial-trust entry point.'
+    elseif ($byCat.ContainsKey('ShellExt')) {
+        Write-MsixLog -Level Warning -Message "Skipping AddLegacyContextMenu: $noAppCom"
     }
 
     # Stage 2g.5 - preview/property/thumbnail shell handlers.
-    if ($byCat.ContainsKey('ManifestFix:ShellHandlerExtension') -and -not $AddAppIsolation) {
+    if ($byCat.ContainsKey('ManifestFix:ShellHandlerExtension') -and -not $noAppCom) {
         $handlerFindings = @($Report.Findings | Where-Object Category -eq 'ManifestFix:ShellHandlerExtension')
         # Handlers whose DLL is not in the package are skipped with a warning;
         # declaring them would name a missing file.
@@ -1019,12 +1025,12 @@ function Invoke-MsixAutoFixFromAnalysis {
             })
         }
     }
-    elseif ($byCat.ContainsKey('ManifestFix:ShellHandlerExtension') -and $AddAppIsolation) {
-        Write-MsixLog -Level Info -Message 'Skipping shell-handler manifest autofix because app isolation was requested; the generated com:Extension is incompatible with the partial-trust entry point.'
+    elseif ($byCat.ContainsKey('ManifestFix:ShellHandlerExtension')) {
+        Write-MsixLog -Level Warning -Message "Skipping AddShellHandlerExtensions: $noAppCom"
     }
 
     # Stage 2h — COM InProcessServer declaration (com:Extension, windows.comServer)
-    if ($byCat.ContainsKey('ComServer') -and -not $AddAppIsolation) {
+    if ($byCat.ContainsKey('ComServer') -and -not $noAppCom) {
         $comFinding = @($Report.Findings | Where-Object Category -eq 'ComServer') | Select-Object -First 1
         # Entries that have a VFS DLL path (package-bundled, auto-fixable)
         # and are not already handled by the ShellExt stage (SurrogateServer)
@@ -1063,8 +1069,11 @@ function Invoke-MsixAutoFixFromAnalysis {
             Write-MsixLog -Level Info -Message "ComServer: no auto-fixable InProc servers (none of the detected CLSIDs resolved to a VFS-bundled DLL)."
         }
     }
-    elseif ($byCat.ContainsKey('ComServer') -and $AddAppIsolation) {
-        Write-MsixLog -Level Info -Message 'Skipping ComServer autofix because app isolation was requested; windows.comServer is incompatible with the partial-trust entry point.'
+    elseif ($byCat.ContainsKey('ComServer')) {
+        # This stage declares them on package level, where they are possible with
+        # an AppContainer too. But then runFullTrust has to stay.
+        $why = if ($RemoveComServerForIsolation) { $noAppCom } else { 'app isolation was requested, and with a COM server the package keeps runFullTrust, with which Windows lets the isolated app use the internet. If the app needs the declaration, run Add-MsixComServerExtension first, or use -IsolationMode AppSilo.' }
+        Write-MsixLog -Level Info -Message "Skipping AddComServer: $why"
     }
 
     # Stage 2i — AppExecutionAlias suggestions
@@ -1113,25 +1122,6 @@ function Invoke-MsixAutoFixFromAnalysis {
         }
     }
 
-    # Stage 3b - requested app isolation, after incompatible additions have been skipped.
-    if ($AddAppIsolation) {
-        if ($byCat.ContainsKey('IsolationBlockedByComServer') -and -not $RemoveComServerForIsolation) {
-            Write-MsixLog -Level Warning -Message 'Skipping AppIsolation: report contains windows.comServer and -RemoveComServerForIsolation was not supplied.'
-        } else {
-            $isoArgs = @{
-                Mode            = $IsolationMode
-                RemoveComServer = [bool]$RemoveComServerForIsolation
-            }
-            if ($IsolationCapabilities) { $isoArgs['Capabilities'] = $IsolationCapabilities }
-            if ($IsolationAppId)        { $isoArgs['AppId']        = $IsolationAppId }
-            $plan.Add([pscustomobject]@{
-                Stage  = 'AddAppIsolation'
-                Reason = "Apply Add-MsixAppIsolation ($IsolationMode)"
-                Steps  = @(@{ Cmdlet = 'Add-MsixAppIsolation'; Args = $isoArgs })
-            })
-        }
-    }
-
     # Stage 4 — PSF fixups (only those NOT already covered by stage 2)
     # Stage 2 lets the app write in its own folder only. A folder outside the
     # package still needs its rule.
@@ -1147,10 +1137,12 @@ function Invoke-MsixAutoFixFromAnalysis {
             ForEach-Object { _MsixGetOwnFolderWrite -Finding $_ } | Sort-Object -Unique |
             ForEach-Object { New-MsixPsfFileRedirectionConfig -Base $_ -Patterns '.*' })
     }
+    if ($AddAppIsolation -and @($kept.dll) -match $script:IsolationPsfRedirection) {
+        Write-MsixLog -Level Warning -Message 'Skipping the file redirection of PSF: app isolation was requested, and that fixup does not load in an AppContainer. For files in the app''s own folder, Set-MsixInstalledLocationVirtualization works there.'
+        $kept = @($kept | Where-Object { $_.dll -notmatch $script:IsolationPsfRedirection })
+    }
     if ($kept.Count -gt 0) {
-        if ($AddAppIsolation) {
-            Write-MsixLog -Level Info -Message 'Skipping PSF fixup injection because app isolation was requested; PSF cannot run inside the isolated AppContainer target.'
-        } elseif ($chromiumPsfTarget) {
+        if ($chromiumPsfTarget) {
             Write-MsixLog -Level Warning -Message (_MsixFormatChromiumPsfSkip -Stage 'InjectPsf' -Target $chromiumPsfTarget)
         } else {
             $plan.Add([pscustomobject]@{
@@ -1174,6 +1166,36 @@ function Invoke-MsixAutoFixFromAnalysis {
                 Stage  = 'BundleVcRuntimes'
                 Reason = 'The PSF fixups need the VC runtime'
                 Steps  = @(@{ Cmdlet = 'Add-MsixVcRuntimeBundle'; Args = @{ SourceFolder = $VcRuntimeSourceFolder } })
+            })
+        }
+    }
+
+    # Last: app isolation looks at everything that is in the package by then.
+    if ($AddAppIsolation) {
+        # What the app has that is not possible in a plain AppContainer. Look now:
+        # Add-MsixAppIsolation would only say so after the other stages have run.
+        $obstacles = @(if ($IsolationMode -eq 'AppContainer') {
+            if (Test-Path -LiteralPath $PackagePath) {
+                (Get-MsixManifest -Path $PackagePath).SelectNodes("//*[local-name()='Application']") |
+                    Where-Object { (-not $IsolationAppId -or $_.GetAttribute('Id') -eq $IsolationAppId) -and (_MsixTestWin32Application -Application $_) } |
+                    ForEach-Object { _MsixGetAppContainerObstacle -Application $_ } | Sort-Object -Unique
+            } elseif ($byCat.ContainsKey('IsolationBlockedByComServer')) { 'windows.comServer' }
+        })
+        if ($RemoveComServerForIsolation) { $obstacles = @($obstacles -notmatch '^windows\.(com|fileExplorer|toast)') }
+        if ($obstacles) {
+            $remove = if ($obstacles -contains 'windows.comServer') { ', or -RemoveComServerForIsolation to take out the COM server and the Explorer menu that needs it' }
+            Write-MsixLog -Level Warning -Message "Skipping AddAppIsolation: Windows does not let an app in a plain AppContainer have $($obstacles -join ', '). Use -IsolationMode AppSilo to keep it$remove."
+        } else {
+            $isoArgs = @{
+                Mode            = $IsolationMode
+                RemoveComServer = [bool]$RemoveComServerForIsolation
+            }
+            if ($PSBoundParameters.ContainsKey('IsolationCapabilities')) { $isoArgs['Capabilities'] = $IsolationCapabilities }
+            if ($IsolationAppId) { $isoArgs['AppId'] = $IsolationAppId }
+            $plan.Add([pscustomobject]@{
+                Stage  = 'AddAppIsolation'
+                Reason = "Apply Add-MsixAppIsolation ($IsolationMode)"
+                Steps  = @(@{ Cmdlet = 'Add-MsixAppIsolation'; Args = $isoArgs })
             })
         }
     }

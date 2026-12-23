@@ -143,7 +143,7 @@ MSIX\
 ├── MSIX.Pipeline.ps1          Invoke-MsixPipeline — sign-once orchestrator
 ├── MSIX.ContextMenu.ps1       com + desktop4/desktop5 context menus (legacy IContextMenu + modern IExplorerCommand)
 ├── MSIX.Scripts.ps1           PSADT-flavoured standard scripts + Set-MsixScriptSignature
-├── MSIX.AppIsolation.ps1      Win32 App Isolation (rescap capabilities, opt-in)
+├── MSIX.AppIsolation.ps1      App isolation: AppContainer / Win32 App Isolation (opt-in)
 ├── MSIX.Investigation.ps1     Static + procmon analysis + recommendations
 ├── MSIX.Scanners.ps1          Read-only Get-Msix*Candidate/*Entry/HeuristicFinding
 ├── MSIX.PackageMutators.ps1   Add-MsixCapability + Remove-Msix*Artifact + payload Add-*
@@ -326,32 +326,32 @@ Bundled templates: `CreateShortcut`, `CopyIconToAppData`, `CleanupOldUserData`,
 
 ## Win32 App Isolation
 
-Opt-in AppContainer isolation. The actual isolation switch is the **AppContainer
-trust level on a partial-trust entry point** — `Add-MsixAppIsolation` sets, on
-each `<Application>`:
+Opt-in. An isolated app runs in an **AppContainer**: Windows denies it the user's
+files, other folders on the drive, HKCU and the network. A capability of the package
+can open some of that, but not HKCU, and not a connection to the PC itself
+(`localhost`). The app's own package data (AppData) always works. There are two modes:
 
-- `EntryPoint="Windows.PartialTrustApplication"` (the full-trust entry point
-  hard-requires `runFullTrust`, which keeps the process full-trust — so it could
-  never isolate);
-- `TrustLevel="appContainer"`; and
-- **removes `runFullTrust`** (incompatible with AppContainer; the partial-trust
-  entry point doesn't need it).
-
-Two modes:
-
-| `-Mode` | Manifest | Status | Behavior |
+| `-Mode` | Manifest | Status | Access that was not granted |
 |---|---|---|---|
-| **AppContainer** (default) | `uap10:RuntimeBehavior="packagedClassicApp"` | **GA** (Win10 2004+) | ungranted access **denied** |
-| **AppSilo** | `uap18:RuntimeBehavior="appSilo"` + `uap18:EntryPoint="Isolated.App"` + `isolatedWin32-*` | **preview** (Win11 24H2) | access **brokered** (consent prompts); raises MinVersion to 26100 |
+| **AppContainer** (default) | `uap10:TrustLevel="appContainer"` + `uap10:RuntimeBehavior="packagedClassicApp"` | **GA** (Win10 2004+) | **denied** |
+| **AppSilo** | `uap18:EntryPoint="Isolated.App"` + `uap18:TrustLevel="appContainer"` + `uap18:RuntimeBehavior="appSilo"` | **preview** (Win11 24H2) | files: Windows **asks the user** (`isolatedWin32-promptForAccess`), but not for a file that the user picks in the file dialog or opens with the app in Explorer; anything else is denied |
 
-`-Capabilities` are standard package capabilities in AppContainer mode (default:
-none — strictest) and `isolatedWin32-*` / device capabilities in AppSilo mode
-(default: `isolatedWin32-promptForAccess`).
+`Add-MsixAppIsolation` sets on each Win32 `<Application>`
+`EntryPoint="Windows.PartialTrustApplication"` and the attributes of the mode. It
+removes `runFullTrust`, unless something in the package still needs it, such as a
+service, a firewall rule or a COM server. The app is isolated with `runFullTrust`
+too, but Windows then lets it use the internet. AppSilo mode also raises
+`MaxVersionTested` to `10.0.26226.0`, because below that Windows ignores the
+`uap18` attributes, and `MinVersion` to `10.0.26100.0`.
+
+`-Capabilities` opens things up: `internetClient` the network, in both modes, and
+`isolatedWin32-*` what a silo offers. Without the parameter, AppContainer mode adds
+none (strictest) and AppSilo mode `isolatedWin32-promptForAccess`.
 
 ```powershell
 $pw = Read-Host -AsSecureString
 
-Get-MsixIsolationCapability   # rich objects: Name / ElementType / Description (AppSilo caps)
+Get-MsixIsolationCapability   # objects: Name / ElementType / Mode / Description
 
 # GA AppContainer (strict): app runs in an AppContainer, ungranted access denied.
 Add-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
@@ -359,29 +359,34 @@ Add-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 # ... grant specific access:
 Add-MsixAppIsolation -PackagePath app.msix -Capabilities internetClient -Pfx cert.pfx -PfxPassword $pw
 
-# Win32 App Isolation silo (preview) with the file-access broker:
+# Win32 App Isolation silo (preview): Windows asks the user for files.
 Add-MsixAppIsolation -PackagePath app.msix -Mode AppSilo -Pfx cert.pfx -PfxPassword $pw
 
-Remove-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw   # restores full trust
+# Back to full trust. -MinVersion undoes the raised MinVersion of AppSilo mode.
+Remove-MsixAppIsolation -PackagePath app.msix -MinVersion 10.0.17763.0 -Pfx cert.pfx -PfxPassword $pw
 ```
 
-**Two things that can't be isolated** (the cmdlet warns/throws) — with escape
-hatches:
-- **PSF packages** (`PsfLauncher*.exe` entry point) — PSF injects fixup DLLs into
-  the target process, which AppContainer blocks. Run **`Remove-MsixPsf`** first:
-  it restores the real executable from config.json and strips the PSF payload
-  (warning about every behaviour that disappears with it).
-- **`windows.comServer` extensions** (e.g. a COM shell context-menu like NppShell)
-  — invalid with a partial-trust entry point. Pass **`-RemoveComServer`** to strip
-  the COM server and its Explorer context-menu verbs (that functionality is lost).
+**What stands in the way:**
+
+| The package has | AppContainer | AppSilo |
+|---|---|---|
+| A COM server of the app, Explorer context menu or toast activation | Refused. **`-RemoveComServer`** strips them; that functionality is lost. A COM server on package level (`Add-MsixComServerExtension`) may stay | Kept; the COM server runs in the silo too. The cmdlet sets `LaunchAndActivationPermission` on it, because otherwise the app itself may not start it |
+| A full trust process, shortcut, AutoPlay, share target, app extension, or a file type verb with parameters | Refused | Kept. The full trust process runs outside the silo |
+| An alias or startup task for another program | Isolated too | That program keeps running at full trust (the cmdlet warns) |
+| A program without relocation information (linked with `/FIXED`, some older ones) | Refused: Windows does not start it in an AppContainer. The cmdlet looks at the program of the app; a helper program like that does not start either | The same |
+| A certificate (`Add-MsixPackageCertificate`) | Kept | Refused together with an `isolatedWin32-*` capability: Windows does not install the package then. `-Capabilities @()` gives a silo in which Windows does not ask for files |
+| The Package Support Framework | Works, but for its file redirection: that fixup does not load in an AppContainer (the cmdlet warns). For an app that writes in its own folder, `Set-MsixInstalledLocationVirtualization` works | The same |
+
+To pack an app in a silo with one of the first two, MakeAppx has to be the one of Windows
+SDK 10.0.26100 or later (`Install-MsixSdkTool`). The cmdlet warns for an older one.
 
 **Verify and tune with the isolation toolkit:**
 
 ```powershell
-# Would this package isolate? (static manifest verdict with reasons)
+# What will this package get? (reads the manifest: mode, blockers, notes)
 Test-MsixIsolation -PackagePath app-isolated.msix
 
-# Is the RUNNING app actually in an AppContainer? (token check: S-1-15-2 SID)
+# Is the RUNNING app actually isolated? (process token: Mode, S-1-15-2 SID)
 Test-MsixIsolation -PackageFamilyName 'MyApp_abc123def'    # or -ProcessId <pid>
 
 # Which capabilities does the app need? Trace it, then map the denials:
@@ -391,10 +396,14 @@ Get-MsixProcMonFailure -PmlPath $pml | Get-MsixIsolationAdvice -Mode AppSilo
 
 > **Validate first.** Many legacy apps break under isolation because they expect
 > broad filesystem/registry access. Prompts alone are NOT proof of isolation
-> (ASR rules also prompt) — only the **`S-1-15-2` AppContainer SID** is
-> (`Test-MsixIsolation`). The **AppSilo** layer is a **preview** feature; if its
-> brokering doesn't engage on a given build the app still runs in the
-> AppContainer (access denied rather than prompted). See `TEST-PLAN.md` Scenario 6.
+> (ASR rules also prompt) — only the token of the process is
+> (`Test-MsixIsolation`). **AppSilo** is a **preview** feature with limits (seen on
+> build 26100). After a Yes for one file, Windows denies the app the other files in
+> that folder, without asking. And once the user has answered a prompt, picked a file
+> in the file dialog or opened one with the app, renaming and replacing files fails
+> everywhere, also in its own package data: test an app that saves its files that way.
+> And in **both** modes an app cannot print through GDI, as most Win32 apps do, except a
+> 32-bit app in a silo with `isolatedWin32-print`. See `TEST-PLAN.md` Scenario 6.
 
 `Invoke-MsixPipeline` supports `AppIsolation` as a first-class config key —
 applied in the same unpack/repack/sign pass as publisher updates and PSF
@@ -494,11 +503,12 @@ $pw = Read-Host -AsSecureString
 Invoke-MsixPipeline -PackagePath app.msix -OutputPath app-fixed.msix -Config @{
     Publisher    = 'CN=Contoso, O=Contoso, C=NL'
     PSF          = @{
-        Fixups           = @( New-MsixPsfFileRedirectionConfig -Base 'logs' -Patterns '.*\.log' )
+        Fixups           = @( New-MsixPsfEnvVarConfig -Variables @{ CONTOSO_MODE = 'packaged' } )
         WorkingDirectory = 'VFS/ProgramFilesX64/Contoso/'
     }
     AppIsolation = @{
-        Capabilities = 'isolatedWin32-promptForAccess', 'isolatedWin32-userProfileMinimal'
+        Mode         = 'AppSilo'
+        Capabilities = 'isolatedWin32-promptForAccess', 'internetClient'
     }
     Signing      = @{
         Pfx                = 'cert.pfx'
@@ -674,7 +684,7 @@ productizes the delta between a vendor package and a customized copy.
   on any command line.
 
 **Earlier in the 0.71 line:** the App Isolation rework (partial-trust
-AppContainer/AppSilo that provably isolates), the isolation toolkit
+AppContainer/AppSilo), the isolation toolkit
 (`Remove-MsixPsf`, `Test-MsixIsolation`, `Get-MsixIsolationAdvice`), packaged
 services, shell handlers, toast activators, package dependencies/certificates,
 distribution (.appinstaller), and the module-wide Get-Help repair.

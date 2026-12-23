@@ -606,17 +606,19 @@ Bundled templates (`Get-MsixStandardScript | Select-Object Name, Description`):
 ## 19. App isolation (opt-in): AppContainer + AppSilo
 
 `Add-MsixAppIsolation` makes a packaged Win32 app run in an **AppContainer**:
-it switches the Application to `EntryPoint="Windows.PartialTrustApplication"`,
-sets `TrustLevel="appContainer"`, and **removes `runFullTrust`** (the full-trust
-entry point requires `runFullTrust`, which keeps the process full-trust — so it
-could never isolate). Two modes:
+Windows denies it the user's files, other folders on the drive, HKCU and the
+network. A capability of the package can open some of that, but not HKCU, and not a
+connection to the PC itself (`localhost`). The app's own package data (AppData)
+always works. Two modes:
 
-- **AppContainer** (default, GA — Win10 2004+): `packagedClassicApp`. Ungranted
-  access is **denied**. `-Capabilities` are **standard package capabilities**.
+- **AppContainer** (default, GA — Win10 2004+): a plain AppContainer. Ungranted
+  access is **denied**. No capability opens the user's files, not even a document
+  that the user opens with the app.
 - **AppSilo** (`-Mode AppSilo`, preview — Win11 24H2): the Win32 App Isolation
-  silo with the consent **broker** on top of the same AppContainer base.
-  `-Capabilities` are **`isolatedWin32-*` / device capabilities**; raises
-  `Windows.Desktop` MinVersion to `10.0.26100.0`.
+  silo. A file that the user picks in the file dialog of the app, or opens with the
+  app in Explorer, works. For other files Windows **asks the user**, with
+  `isolatedWin32-promptForAccess`. The package installs on `10.0.26100.0` and later
+  only. Read the limits for files in the help of the cmdlet first.
 
 **Validate first** — many legacy apps break under isolation because they rely on
 broad filesystem / registry access.  Use Microsoft's
@@ -629,49 +631,75 @@ $pw = Read-Host -AsSecureString -Prompt 'PFX password'
 # GA AppContainer (strict): ungranted access denied, no capabilities granted
 Add-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
 
-# AppContainer with specific standard capabilities granted
+# AppContainer that may use the internet and the home or work network
 Add-MsixAppIsolation -PackagePath app.msix `
     -Capabilities internetClient, privateNetworkClientServer `
     -Pfx cert.pfx -PfxPassword $pw
 
-# AppSilo (preview): brokered access with the consent prompt
-# (see all documented silo capabilities: Get-MsixIsolationCapability)
+# AppSilo (preview): Windows asks the user for files, and the internet works
+# (see all capabilities that help: Get-MsixIsolationCapability)
 Add-MsixAppIsolation -PackagePath app.msix -Mode AppSilo `
-    -Capabilities 'isolatedWin32-promptForAccess', 'isolatedWin32-userProfileMinimal' `
+    -Capabilities isolatedWin32-promptForAccess, internetClient `
     -Pfx cert.pfx -PfxPassword $pw
 
-# Remove isolation entirely (restores FullTrustApplication + runFullTrust)
-Remove-MsixAppIsolation -PackagePath app.msix -Pfx cert.pfx -PfxPassword $pw
+# What will the app get? Then, once it runs: what did it get?
+Test-MsixIsolation -PackagePath app.msix | Format-List Mode, WouldIsolate, Reasons, Notes
+Test-MsixIsolation -PackageFamilyName 'MyApp_abc123def' | Format-List Mode, AppContainerSid, IntegrityLevel
+
+# Remove isolation entirely (restores FullTrustApplication + runFullTrust).
+# -MinVersion sets back what -Mode AppSilo raised.
+Remove-MsixAppIsolation -PackagePath app.msix -MinVersion 10.0.17763.0 -Pfx cert.pfx -PfxPassword $pw
 
 # Preview what the manifest would look like — no package written
 Add-MsixAppIsolation -PackagePath app.msix -Mode AppSilo -Pfx cert.pfx -PfxPassword $pw -WhatIf
 ```
 
-Common **AppSilo** capabilities and their meaning (`isolatedWin32-*` are ignored
-with a warning in AppContainer mode — use standard capability names there):
+The capabilities that help (`Get-MsixIsolationCapability`). `isolatedWin32-*` is
+for AppSilo; an app in a plain AppContainer does not start with it, so
+AppContainer mode leaves it out with a warning:
 
-| Capability | Grants |
-|---|---|
-| `isolatedWin32-promptForAccess` | Broker dialog for resources outside the isolation boundary |
-| `isolatedWin32-userProfileMinimal` | Read/write to a minimal set of known user folders |
-| `isolatedWin32-userProfile` | Broader user-profile access (AppData, Documents, etc.) |
-| `isolatedWin32-internetClient` | Outbound internet connections |
-| `isolatedWin32-internetClientServer` | Inbound + outbound internet connections |
-| `isolatedWin32-privateNetworkClientServer` | LAN access |
-| `isolatedWin32-allowElevation` | UAC elevation inside the isolation boundary |
-| `isolatedWin32-fullFileSystemAccess` | Broad filesystem access (defeats much of the isolation benefit) |
+| Capability | Mode | Grants |
+|---|---|---|
+| `internetClient` | both | Outbound connections |
+| `internetClientServer` | both | The same, plus inbound connections |
+| `privateNetworkClientServer` | both | The home or work network, in and out |
+| `microphone`, `webcam` | both | The device |
+| `isolatedWin32-promptForAccess` | AppSilo | Windows asks the user when the app opens a file, and remembers the answer |
+| `isolatedWin32-accessToPublisherDirectory` | AppSilo | Read and write, without a prompt, in folders whose name ends with the publisher ID, such as `C:\ProgramData\Contoso_8wekyb3d8bbwe` |
+| `isolatedWin32-volumeRootMinimal` | AppSilo | List `C:\` |
+| `isolatedWin32-profilesRootMinimal` | AppSilo | List `C:\Users` |
+| `isolatedWin32-userProfileMinimal` | AppSilo | Pass through the user's profile folder, without listing it |
+| `isolatedWin32-dotNetBreadcrumbStore` | AppSilo | Write to the .NET breadcrumb store |
+| `isolatedWin32-sysTrayIcon` | AppSilo | An icon and notifications in the system tray |
+| `isolatedWin32-shellExtensionContextMenu` | AppSilo | COM-based entries in the Explorer context menu. On build 26100 the menu also works without it |
+| `isolatedWin32-print` | AppSilo | Printing through GDI, as most Win32 apps do. On build 26100 it only helps a 32-bit app |
 
-Two package shapes **cannot** be isolated (the cmdlet warns / throws):
-a **PSF launcher** entry point (`PsfLauncher*.exe` — PSF injects fixup DLLs,
-which AppContainer blocks) and a **`windows.comServer`** extension (invalid
-with a partial-trust entry point). Verify isolation actually engaged by
-checking the running process for an `S-1-15-2` AppContainer SID — see
-`TEST-PLAN.md` Scenario 6.
+Windows knows no other `isolatedWin32-*` names. The package installs with one, but
+the app gets nothing. HKCU and HKLM writes are never possible.
+
+An app in a **plain AppContainer** cannot have a COM server (one on package level may
+stay), Explorer context menu, toast activation, full trust process, shortcut,
+AutoPlay, share target or app extension: the cmdlet stops and names what is in the
+way. `-RemoveComServer` strips the COM server with its menu and toast activation, or
+use `-Mode AppSilo`, where the app keeps everything (with MakeAppx from Windows SDK
+10.0.26100 or later). A program without relocation information cannot be isolated in
+either mode. A **PSF** package can. Only its file
+redirection does not work: that fixup does not load in an AppContainer. For an app
+that writes in its own folder, use `Set-MsixInstalledLocationVirtualization`.
+
+Windows does not install a package that has a **certificate** in it
+(`Add-MsixPackageCertificate`) and an `isolatedWin32-*` capability, so AppSilo mode
+refuses that too. With `-Capabilities @()` the app gets its silo, but Windows does not
+ask the user for files.
 
 > The pipeline supports isolation natively — add
 > `AppIsolation = @{ Mode = 'AppContainer'|'AppSilo'; Capabilities = @(...) }`
-> to your `Invoke-MsixPipeline` config alongside `PSF` and `Signing`; it applies
-> the same model in one unpack/repack/sign pass.
+> to your `Invoke-MsixPipeline` config alongside `PSF` and `Signing`; it gives the
+> same package in one unpack/repack/sign pass. AutoFix has
+> `-AddAppIsolation -IsolationMode … -IsolationCapabilities …`: it isolates the app
+> after its other fixes, and the log names the fixes that it leaves out because they
+> do not work in an isolated app. An app that uses the network, according to the
+> report, also gets `internetClient`.
 
 ---
 

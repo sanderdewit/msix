@@ -688,7 +688,7 @@ function Set-MsixManifestMaxVersionTested {
           19041 — desktop6 file/registry virtualization (2004)
           20348 — com4 in-process COM servers (Server 2022, Win11)
           22000 — desktop9 legacy IContextMenu handlers (Win11 21H2)
-          26100 — Win32 App Isolation rescap capabilities
+          26226 — Win32 App Isolation (uap18 attributes)
 
         The function is idempotent: bumps only when the current value is
         lower than -MinBuild. Mutates in place.

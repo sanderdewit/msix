@@ -474,24 +474,31 @@ function Get-MsixStaticAnalysis {
                 Recommendation = 'Inspect existing config.json before adding more fixups.'
                 AppId        = ($psfApps | ForEach-Object { $_.GetAttribute('Id') }) -join ','
             }
-            $findings += [pscustomobject]@{
-                Severity       = 'Warning'
-                Category       = 'IsolationBlockedByPsf'
-                Symptom        = 'Package uses PSF launchers, which cannot be used with AppContainer / Win32 App Isolation.'
-                Recommendation = "Run Remove-MsixPsf before Add-MsixAppIsolation, then validate the app without the PSF behaviours that were stripped."
-                AppId          = ($psfApps | ForEach-Object { $_.GetAttribute('Id') }) -join ','
-                Evidence       = ($psfApps | ForEach-Object { $_.GetAttribute('Executable') }) -join ', '
+            $redirected = @($psfApps | Where-Object {
+                $psf = _MsixFindPsfConfig -Workspace $workspace -LauncherPath $_.GetAttribute('Executable') -AppId $_.GetAttribute('Id')
+                @($psf.Config.processes.fixups.dll) -match $script:IsolationPsfRedirection
+            })
+            if ($redirected) {
+                $findings += [pscustomobject]@{
+                    Severity       = 'Warning'
+                    Category       = 'IsolationLosesFileRedirection'
+                    Symptom        = 'The package uses the file redirection of PSF, which does not load in an isolated app.'
+                    Recommendation = "Only for app isolation: use Set-MsixInstalledLocationVirtualization for files in the app's own folder. The other PSF fixups keep working."
+                    AppId          = ($redirected | ForEach-Object { $_.GetAttribute('Id') }) -join ','
+                    Evidence       = 'FileRedirectionFixup'
+                }
             }
         }
 
-        $comServerExts = @($manifest.SelectNodes("//*[local-name()='Extension' and @Category='windows.comServer']"))
-        if ($comServerExts) {
+        # A COM server on package level is not in the way.
+        $comApps = @($apps | Where-Object { @(_MsixGetAppContainerObstacle -Application $_) -contains 'windows.comServer' })
+        if ($comApps) {
             $findings += [pscustomobject]@{
                 Severity       = 'Warning'
                 Category       = 'IsolationBlockedByComServer'
-                Symptom        = "Package declares $($comServerExts.Count) windows.comServer extension(s), which are invalid with the partial-trust entry point required for isolation."
-                Recommendation = "Use Add-MsixAppIsolation -RemoveComServer only if losing COM activation / shell menu functionality is acceptable."
-                AppId          = $null
+                Symptom        = 'The app has a COM server, which Windows does not allow in a plain AppContainer.'
+                Recommendation = 'Only for app isolation: Add-MsixAppIsolation -Mode AppSilo keeps the COM server. -RemoveComServer takes it out, together with the Explorer menu that needs it.'
+                AppId          = ($comApps | ForEach-Object { $_.GetAttribute('Id') }) -join ','
                 Evidence       = 'windows.comServer'
             }
         }

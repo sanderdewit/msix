@@ -251,12 +251,23 @@ stays read-only (error 5), and other keys need the rights they always need.
 
 ## Scenario 6 — Win32 App Isolation opt-in
 
-Verifies `Add-MsixAppIsolation` produces a Win32 App Isolation-enabled package.
+Verifies that an app from `Add-MsixAppIsolation` really runs isolated, in both
+modes, and that Windows asks the user for files in AppSilo mode.
 
 ### Setup
 
-- Windows 11 24H2 (build 26100) or later.
-- Test MSIX of a Win32 app with known capability needs.
+- Windows 11 24H2 (build 26100) or later. Windows Sandbox will do, but UAC is off
+  there. The file dialog and the tray icon of an app in AppSilo mode then fail, also
+  when they would work on a normal PC. So first switch UAC on inside the Sandbox:
+
+  ```powershell
+  Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System EnableLUA 1
+  Restart-Computer   # restarts Windows in the Sandbox, and keeps what is in it
+  ```
+
+- Test MSIX of a Win32 app that can open a file, such as Notepad++, and that has
+  a file type association for one of its file types.
+- A file outside the user's profile, for example `C:\Data\test.txt`.
 
 ### Steps
 
@@ -266,81 +277,87 @@ Add-MsixAppIsolation -PackagePath 'C:\lab\App.msix' -OutputPath 'C:\lab\App-isol
 
 # Grant specific access:
 Add-MsixAppIsolation -PackagePath 'C:\lab\App.msix' -Capabilities internetClient `
-    -OutputPath 'C:\lab\App-isolated.msix'
+    -OutputPath 'C:\lab\App-internet.msix'
 
-# AppSilo (preview): brokered access (consent prompts).
+# AppSilo (preview): Windows asks the user.
 Add-MsixAppIsolation -PackagePath 'C:\lab\App.msix' -Mode AppSilo `
     -OutputPath 'C:\lab\App-silo.msix'
+
+# What the module expects of each of them:
+Get-Item 'C:\lab\App-*.msix' | ForEach-Object { Test-MsixIsolation -PackagePath $_.FullName } |
+    Format-List ApplicationId, Mode, WouldIsolate, Reasons, Notes
+
+# And back:
+Remove-MsixAppIsolation -PackagePath 'C:\lab\App-silo.msix' -MinVersion 10.0.17763.0 `
+    -OutputPath 'C:\lab\App-back.msix'
 ```
 
-### Expected — the AppContainer base (both modes)
-
-The isolation boundary is `TrustLevel="appContainer"` reached via a **partial-trust
-entry point**. On each `<Application>`:
-
-- `EntryPoint="Windows.PartialTrustApplication"` — the full-trust entry point
-  hard-requires `runFullTrust` (which keeps the process full-trust), so it can
-  never isolate; the partial-trust entry point is what lets the app drop to
-  AppContainer.
-- `TrustLevel="appContainer"`.
-- **`runFullTrust` is REMOVED** — it's incompatible with AppContainer, and the
-  partial-trust entry point doesn't require it. (This is the change that actually
-  makes the app isolate; the earlier full-trust + runFullTrust approach never did.)
-
-**AppContainer mode** (default, GA — Win10 2004+): adds
-`uap10:TrustLevel="appContainer"` + `uap10:RuntimeBehavior="packagedClassicApp"`.
-`-Capabilities` are standard package capabilities (e.g. `internetClient`),
-resolved to their namespace.
-
-**AppSilo mode** (preview — Win11 24H2): adds `uap18:RuntimeBehavior="appSilo"`,
-`uap18:EntryPoint="Isolated.App"`, the requested `isolatedWin32-*` capabilities
-(default `isolatedWin32-promptForAccess`), and raises `Windows.Desktop`
-MinVersion to `10.0.26100.0` (so the package won't install before 24H2).
-
-**Cannot be isolated** (the cmdlet detects both): a `PsfLauncher*.exe` entry
-point (PSF — warns) and a `windows.comServer` extension (invalid with a
-partial-trust entry point — throws; strip the COM server + its context-menu first).
-
-### How to confirm isolation is *actually* active
-
-The behavioural test (the access prompt) is necessary but not sufficient —
-prompts can come from other features (e.g. ASR rules). The **definitive** check
-is the process token:
+Install one package at a time, start the app from the Start menu, and leave it
+running for the check:
 
 ```powershell
-# launch the PACKAGED app (not a same-named desktop install), then:
-Get-Process <exe> | Select-Object Id, Path     # Path must be under …\WindowsApps\…
+Test-MsixIsolation -PackageFamilyName (Get-AppxPackage *App*).PackageFamilyName
 ```
 
-In **Process Explorer → Security**, an isolated process shows an
-**AppContainer SID `S-1-15-2-…`** and **AppContainer / Low** integrity. If you
-instead see **Medium** integrity and no `S-1-15-2` SID, the app is **not**
-isolated regardless of what the manifest says.
+### Expected — the running app
 
-### Common failure mode — "it still runs full-trust"
+| | Not isolated, and after Remove | AppContainer | AppSilo |
+|---|---|---|---|
+| `Mode` of the process | None | AppContainer | AppSilo |
+| `AppContainerSid` | empty | `S-1-15-2-…` | `S-1-15-2-…` |
+| Open `C:\Data\test.txt` without a file dialog, for example from the command line | works | denied | Windows asks. Yes: works, and it does not ask again, except once more for writing. No: denied |
+| The same without `isolatedWin32-promptForAccess` (`-Capabilities @()`) | | | denied |
+| Pick a file in the app's own Open dialog, or double-click a file of its type in Explorer | works | denied | works, without a question |
+| Save settings in AppData | works | works | works |
+| Settings in HKCU | works | denied | denied, without a prompt |
+| Internet | works | only with `internetClient` | only with `internetClient` |
+| A program on the same PC (`localhost`) | works | denied | denied |
+| Icon in the system tray | works | no icon | only with `isolatedWin32-sysTrayIcon` |
+| Print through GDI, as most Win32 apps do (seen on build 26100) | works | fails | only a 32-bit app, with `isolatedWin32-print` |
 
-The single most important cause was the manifest model itself: an app that keeps
-`EntryPoint="Windows.FullTrustApplication"` + `runFullTrust` runs full-trust no
-matter what other isolation attributes are present (this was the v0.71.0 bug,
-fixed in v0.71.1 by switching to `Windows.PartialTrustApplication` and removing
-`runFullTrust`). If you still see Medium integrity / no `S-1-15-2` SID:
+The token of the process is the definitive check, not the prompt: prompts can come
+from other features (e.g. ASR rules). **Process Explorer → Security** shows the
+same `S-1-15-2-…` SID and **AppContainer / Low** integrity. Look at the packaged
+app (`…\WindowsApps\…`), not at a same-named desktop install.
 
-1. **Re-pack with v0.71.1+.** Confirm the manifest has
-   `EntryPoint="Windows.PartialTrustApplication"`, `TrustLevel="appContainer"`,
-   and **no** `runFullTrust`. The GA AppContainer mode (default) isolates on
-   Windows 10 2004+ / 11.
-2. **Right process?** Make sure you launched the **packaged** app
-   (`…\WindowsApps\…`), not a same-named desktop install. A packaged app — even
-   a non-isolated one — carries package SIDs; the *desktop* install won't.
-3. **Don't confuse ASR with isolation.** An ASR "block executable …" prompt is
-   not the isolation broker; only an `S-1-15-2` AppContainer SID confirms isolation.
-4. **AppSilo brokering is preview.** `-Mode AppContainer` (GA) reliably enters an
-   AppContainer (access denied). The `-Mode AppSilo` broker (consent prompts) is a
-   preview layer; if it doesn't engage on a given build, the app still runs in the
-   AppContainer — access is denied rather than prompted. Windows Sandbox is a
-   reduced VM and is not a reliable place to verify isolation; use a real host.
-5. **Blockers.** A `PsfLauncher*.exe` entry point (PSF) or a `windows.comServer`
-   extension cannot be isolated — `Add-MsixAppIsolation` warns / throws.
+### Expected — the manifest
+
+On each isolated `<Application>`:
+
+- both modes: `EntryPoint="Windows.PartialTrustApplication"`;
+- AppContainer: `uap10:TrustLevel="appContainer"` and
+  `uap10:RuntimeBehavior="packagedClassicApp"`;
+- AppSilo: `uap18:EntryPoint="Isolated.App"`, `uap18:TrustLevel="appContainer"` and
+  `uap18:RuntimeBehavior="appSilo"`; and for `Windows.Desktop`
+  `MaxVersionTested` at least `10.0.26226.0` and `MinVersion` at least `10.0.26100.0`.
+
+`runFullTrust` is gone, unless something in the package needs it. The log then
+says what.
+
+### When the result is different
+
+`Test-MsixIsolation -PackagePath` names the first four of these.
+
+1. **`Mode` is AppContainer or None, and you expected AppSilo.** `MaxVersionTested`
+   is below `10.0.26226.0`: Windows then ignores the `uap18` attributes. Packages
+   from older versions of the module have this fault: isolate them again. Those from
+   0.71.0 run at full trust. Later ones are in a plain AppContainer, and with
+   `isolatedWin32-promptForAccess`, the default, they do not start at all.
+2. **The app does not start.** Event log
+   `Microsoft-Windows-AppModel-Runtime/Admin`: `0x80070057` means an
+   `isolatedWin32-*` capability with an app in a plain AppContainer; `0x8007026F`
+   means a program without relocation information.
+3. **The internet works without `internetClient`.** The package has `runFullTrust`.
+   Windows then opens the network for the isolated app too.
+4. **The package does not install (`0x80073CF6`, `windows.certificates`).** It has both a
+   certificate and an `isolatedWin32-*` capability.
+5. **Windows denies a file without asking.** After a Yes for one file it does so for
+   everything else in that folder (seen on build 26100). After a Yes for the folder
+   itself, the app can read the files in it, and Windows asks per file for writing.
+6. **The app cannot save any more.** Once the user has answered a prompt, picked a
+   file in the file dialog or opened one with the app, renaming and replacing files
+   fails (seen on build 26100), also in the app's own package data and after a new
+   start. Many programs save that way.
 
 ---
 

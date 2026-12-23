@@ -55,11 +55,4 @@ Describe 'Static analysis coverage for new manifest/autofix features' -Tag 'Stat
         $src | Should -Match 'Get-MsixServiceEntry -PackagePath \$PackagePath -WorkspacePath \$shared'
         $src | Should -Match 'Get-MsixShellHandlerEntry -PackagePath \$PackagePath -WorkspacePath \$shared'
     }
-
-    It 'emits explicit isolation blocker categories for v0.71.3 tooling' {
-        $src = Get-Content -LiteralPath (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\MSIX.Investigation.ps1')) -Raw
-        $src | Should -Match "Category\s+=\s+'IsolationBlockedByPsf'"
-        $src | Should -Match "Category\s+=\s+'IsolationBlockedByComServer'"
-        $src | Should -Match 'Remove-MsixPsf before Add-MsixAppIsolation'
-    }
 }

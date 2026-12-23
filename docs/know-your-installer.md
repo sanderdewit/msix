@@ -57,7 +57,8 @@ generated `accelerator.xml`.
 - [ ] You have a valid code-signing certificate (or are using Trusted Signing
       / Azure Key Vault — see todo).
 - [ ] You verified MaxVersionTested matches your minimum target (default
-      10.0.17763.0; 21H2 for legacy ContextMenu; 24H2 for App Isolation).
+      10.0.17763.0; 21H2 for legacy ContextMenu; 10.0.26226.0 for App
+      Isolation in AppSilo mode, which `Add-MsixAppIsolation` sets itself).
 
 ## After conversion
 
